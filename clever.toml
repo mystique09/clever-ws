@@ -1,0 +1,5 @@
+[package]
+name = "clever_ws"
+
+[deps]
+tls13 = { hash = "sha256:d4199ecc143e73e9b26e606de8675ee2ed4f4250e2dca608fa52fd9a869b146e", caps = [] }

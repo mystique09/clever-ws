@@ -1,0 +1,346 @@
+package clever_ws
+
+import tls13.{tls13_client_new, tls13_close, tls13_entropy_size, tls13_feed, tls13_output,
+  tls13_read, tls13_state_size, tls13_status, tls13_work_size, tls13_write}
+
+// Unified WebSocket transport over `Net`:
+// - Plain TCP (`ws://`)
+// - TLS 1.3 (`wss://` via CleverLang's sans-I/O `tls13` package, 0 unsafe, 0 extern)
+// - Server-side already-accepted TCP socket (`wsStreamFromAccepted`)
+
+private const WS_TLS_ERR: U64 = 18446744073709551360u64
+private const WS_TLS_IN_BUF: U64 = 65536u64
+private const WS_TLS_OUT_BUF: U64 = 20480u64
+private const WS_RX_CHUNK: U64 = 16384u64
+private const WS_RX_COMPACT_THRESHOLD: U64 = 32768u64
+
+data WsStream(
+  val h: U64,
+  val isTls: Bool,
+  val st: Bytes,
+  val wk: Bytes,
+  val ks: Array<Secret<U8>, 3072>,
+  val tlsIn: Bytes,
+  val tlsInPos: U64,
+  val tlsInLen: U64,
+  val tlsOut: Bytes,
+  val rxBuf: Bytes,
+  val rxPos: U64,
+  val err: String
+)
+
+fun wsStreamClosed(): WsStream =
+  WsStream(
+    0u64,
+    false,
+    Bytes(),
+    Bytes(),
+    [0u8; 3072],
+    Bytes(),
+    0u64,
+    0u64,
+    Bytes(),
+    Bytes(),
+    0u64,
+    "closed"
+  )
+
+// Wrap an already-accepted server-side TCP socket handle `c`.
+fun wsStreamFromAccepted(c: U64): WsStream =
+  WsStream(
+    c,
+    false,
+    Bytes(),
+    Bytes(),
+    [0u8; 3072],
+    Bytes(),
+    0u64,
+    0u64,
+    Bytes(),
+    Bytes(),
+    0u64,
+    ""
+  )
+
+fun WsStream.isOpen(&this): Bool = this.h != 0u64 && this.err.utf8.len == 0u64
+
+private fun wsSendAllRaw(net: &mut Net, c: U64, src: &Bytes): Bool {
+  var put = 0u64
+  for (k in 0u64 until src.len + 1u64) {
+    if (put >= src.len) { break }
+    val n = net.send(c, src.sub(put, src.len - put))
+    if (n == 0u64 || n > src.len - put) { return false }
+    put = put + n
+  }
+  put == src.len
+}
+
+private fun wsTlsDrain(net: &mut Net, c: U64, st: &mut Bytes, wk: &Bytes, out: &mut Bytes): Bool {
+  for (k in 0u64 until 1048576u64) {
+    val n = tls13_output(st, wk, out)
+    if (n >= WS_TLS_ERR) { return false }
+    if (n == 0u64) { return true }
+    if (!wsSendAllRaw(net, c, out.sub(0u64, n))) { return false }
+  }
+  true
+}
+
+private fun wsTlsHandshakeOnSocket(
+  net: &mut Net,
+  rng: &mut Rng,
+  c: U64,
+  host: &Bytes,
+  anchor: &Bytes,
+  nowSecs: U64,
+  timeoutMs: U64
+): Result<WsStream, String> {
+  var st = Bytes.zeros(tls13_state_size())
+  var wk = Bytes.zeros(tls13_work_size())
+  var ks: Array<Secret<U8>, 3072> = [0u8; 3072]
+  var ent = Bytes.zeros(tls13_entropy_size())
+  rng.fill(ent)
+  if (tls13_client_new(st, wk, ks, ent, host, anchor, 3u64, 3u64, nowSecs) != 0u64) {
+    return Err("TLS 1.3 client rejected configuration (invalid anchor or host > 255 bytes)")
+  }
+  var out = Bytes.zeros(WS_TLS_OUT_BUF)
+  var inb = Bytes.zeros(WS_TLS_IN_BUF)
+  var pos = 0u64
+  var len = 0u64
+  if (!wsTlsDrain(net, c, st, wk, out)) {
+    return Err("TLS 1.3 connection failed while sending ClientHello")
+  }
+  for (k in 0u64 until 100000u64) {
+    val s = tls13_status(st, wk)
+    if (s >= WS_TLS_ERR) { return Err("TLS 1.3 engine error during handshake") }
+    if ((s & 8u64) != 0u64) {
+      wsTlsDrain(net, c, st, wk, out)
+      val alert = (s >> 8) & 0x1ffu64
+      val code = if (alert >= 256u64) { alert - 256u64 } else { alert }
+      return Err("TLS 1.3 handshake failed with alert $code")
+    }
+    if ((s & 1u64) != 0u64) {
+      return Ok(WsStream(c, true, st, wk, ks, inb, pos, len, out, Bytes(), 0u64, ""))
+    }
+    if (pos >= len) {
+      val n = net.recvTimeout(c, inb, timeoutMs)
+      if (n == 0u64 || n == fsFail || n == netAgain) {
+        val why = if (n == netAgain) { "timed out" } else { "closed" }
+        return Err("TLS 1.3 handshake $why")
+      }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= WS_TLS_ERR || used > len - pos) { return Err("TLS 1.3 feed error during handshake") }
+    pos = pos + used
+    if (!wsTlsDrain(net, c, st, wk, out)) { return Err("TLS 1.3 send failed during handshake") }
+    if (used == 0u64 && (tls13_status(st, wk) & 9u64) == 0u64) {
+      return Err("TLS 1.3 handshake stalled")
+    }
+  }
+  Err("TLS 1.3 handshake did not complete")
+}
+
+// Open a plain TCP (`secure = false`) or TLS 1.3 (`secure = true`) WebSocket transport stream.
+fun wsStreamConnect(
+  net: &mut Net,
+  rng: &mut Rng,
+  host: &String,
+  port: U64,
+  secure: Bool,
+  caAnchors: &Buf<Bytes>,
+  nowSecs: U64,
+  timeoutMs: U64
+): Result<WsStream, String> {
+  if (!secure) {
+    val c = net.connectTimeout(host.utf8, port, timeoutMs)
+    if (c == 0u64) {
+      return Err("cannot connect to ${host}:${port}")
+    }
+    net.setNoDelay(c, 1u64)
+    return Ok(wsStreamFromAccepted(c))
+  }
+
+  if (caAnchors.len == 0u64) {
+    return Err("wss:// requires TLS 1.3 CA trust anchors (caAnchors) to be configured")
+  }
+
+  var lastErr = "TLS 1.3 handshake failed"
+  for (i in 0u64 until caAnchors.len) {
+    val c = net.connectTimeout(host.utf8, port, timeoutMs)
+    if (c == 0u64) {
+      return Err("cannot connect to ${host}:${port}")
+    }
+    net.setNoDelay(c, 1u64)
+    val anchor = caAnchors[i].share()
+    val hs = wsTlsHandshakeOnSocket(net, rng, c, host.utf8, anchor, nowSecs, timeoutMs)
+    when (hs) {
+      is Ok -> return hs
+      is Err -> {
+        net.close(c)
+        lastErr = hs.error.share()
+      }
+    }
+  }
+  Err(lastErr)
+}
+
+// Write all bytes over plain TCP or TLS 1.3.
+fun WsStream.writeAll(&mut this, net: &mut Net, payload: &Bytes): Result<Bool, String> {
+  if (!this.isOpen()) { return Err("stream is closed: ${this.err}") }
+  if (!this.isTls) {
+    val ok = wsSendAllRaw(net, this.h, payload)
+    if (!ok) {
+      this = this.copy(err = "write failed on TCP socket")
+      return Err("write failed on TCP socket")
+    }
+    return Ok(true)
+  }
+
+  var st = this.st.share()
+  var wk = this.wk.share()
+  var out = this.tlsOut.share()
+  var inb = this.tlsIn.share()
+  var rx = this.rxBuf.share()
+  val h = this.h
+  val tlsInPos = this.tlsInPos
+  val tlsInLen = this.tlsInLen
+  val rxPos = this.rxPos
+  var ks = this.ks
+  this = this.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var put = 0u64
+  var why = ""
+  for (k in 0u64 until payload.len + 1u64) {
+    if (put >= payload.len) { break }
+    val w = tls13_write(st, wk, ks, payload.sub(put, payload.len - put))
+    if (w >= WS_TLS_ERR || w > payload.len - put) { why = "TLS 1.3 write error"; break }
+    put = put + w
+    if (!wsTlsDrain(net, h, st, wk, out)) { why = "TLS 1.3 socket send failed"; break }
+  }
+  this = WsStream(h, true, st, wk, ks, inb, tlsInPos, tlsInLen, out, rx, rxPos, why.share())
+  if (why.utf8.len > 0u64) { return Err(why) }
+  Ok(true)
+}
+
+// Receive up to `buf.len` plaintext bytes from the stream.
+private fun wsStreamRecvChunk(s0: &mut WsStream, net: &mut Net, buf: &mut Bytes, timeoutMs: U64): Result<U64, String> {
+  if (!s0.isOpen()) { return Err("stream is closed: ${s0.err}") }
+  if (!s0.isTls) {
+    val n = net.recvTimeout(s0.h, buf, timeoutMs)
+    if (n == netAgain) { return Err("read timed out after ${timeoutMs}ms") }
+    if (n == fsFail || n > buf.len) {
+      s0 = s0.copy(err = "socket recv failed")
+      return Err("socket recv failed")
+    }
+    if (n == 0u64) {
+      s0 = s0.copy(err = "connection closed by peer")
+      return Err("connection closed by peer")
+    }
+    return Ok(n)
+  }
+
+  var st = s0.st.share()
+  var wk = s0.wk.share()
+  var out = s0.tlsOut.share()
+  var inb = s0.tlsIn.share()
+  var rx = s0.rxBuf.share()
+  val h = s0.h
+  val rxPos = s0.rxPos
+  var pos = s0.tlsInPos
+  var len = s0.tlsInLen
+  var ks = s0.ks
+  s0 = s0.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var res = 0u64
+  var why = ""
+
+  for (k in 0u64 until 1000000u64) {
+    val a = tls13_read(st, wk, buf)
+    if (a >= WS_TLS_ERR) { why = "TLS 1.3 read error"; break }
+    if (a > 0u64) { res = a; break }
+    val s = tls13_status(st, wk)
+    if (s >= WS_TLS_ERR) { why = "TLS 1.3 status error"; break }
+    if ((s & 8u64) != 0u64) { why = "TLS 1.3 peer sent fatal alert"; break }
+    if ((s & 2u64) != 0u64) { why = "TLS 1.3 connection closed by peer"; break }
+    if (pos >= len) {
+      val n = net.recvTimeout(h, inb, timeoutMs)
+      if (n == netAgain) { why = "TLS 1.3 read timed out"; break }
+      if (n == 0u64) { why = "TLS 1.3 connection closed unexpectedly"; break }
+      if (n == fsFail) { why = "TLS 1.3 socket read failed"; break }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= WS_TLS_ERR || used > len - pos) { why = "TLS 1.3 feed error"; break }
+    pos = pos + used
+    if (!wsTlsDrain(net, h, st, wk, out)) { why = "TLS 1.3 send failed"; break }
+    if (used == 0u64 && (tls13_status(st, wk) & 42u64) == 0u64) {
+      why = "TLS 1.3 read stalled"
+      break
+    }
+  }
+
+  val errStr = if (why.utf8.len > 0u64) { why } else { "" }
+  s0 = WsStream(h, true, st, wk, ks, inb, pos, len, out, rx, rxPos, errStr.share())
+  if (errStr.utf8.len > 0u64) { return Err(errStr) }
+  Ok(res)
+}
+
+// Read more plaintext bytes from the underlying socket/TLS engine and append them into `rxBuf`.
+fun WsStream.readMore(&mut this, net: &mut Net, timeoutMs: U64): Result<U64, String> {
+  var tmp = Bytes.zeros(WS_RX_CHUNK)
+  val r = wsStreamRecvChunk(this, net, tmp, timeoutMs)
+  val n = when (r) {
+    is Ok -> r.value
+    is Err -> return Err(r.error.share())
+  }
+  var rx = this.rxBuf.share()
+  var pos = this.rxPos
+  this = this.copy(rxBuf = Bytes())
+  if (pos > 0u64 && pos >= rx.len) {
+    rx = Bytes()
+    pos = 0u64
+  } else if (pos >= WS_RX_COMPACT_THRESHOLD) {
+    rx = rx.sub(pos, rx.len - pos).toBuf()
+    pos = 0u64
+  }
+  rx.append(tmp.sub(0u64, n))
+  this = this.copy(rxBuf = rx, rxPos = pos)
+  Ok(n)
+}
+
+// Advance `rxPos` by `count` bytes and compact `rxBuf` when exhausted or past threshold.
+fun WsStream.consumeRx(&mut this, count: U64) {
+  val nextPos = this.rxPos + count
+  if (nextPos >= this.rxBuf.len) {
+    this = this.copy(rxBuf = Bytes(), rxPos = 0u64)
+  } else if (nextPos >= WS_RX_COMPACT_THRESHOLD) {
+    val rem = this.rxBuf.sub(nextPos, this.rxBuf.len - nextPos).toBuf()
+    this = this.copy(rxBuf = rem, rxPos = 0u64)
+  } else {
+    this = this.copy(rxPos = nextPos)
+  }
+}
+
+// Return the unread slice of `rxBuf` as a standalone `Bytes` buffer (used during handshake).
+fun WsStream.unreadBytes(&this): Bytes {
+  if (this.rxPos >= this.rxBuf.len) { return Bytes() }
+  this.rxBuf.sub(this.rxPos, this.rxBuf.len - this.rxPos).toBuf()
+}
+
+// Gracefully close the transport (TLS close_notify + TCP close).
+fun WsStream.close(&mut this, net: &mut Net) {
+  if (this.h == 0u64) { return }
+  val h = this.h
+  if (this.isTls && this.err.utf8.len == 0u64) {
+    var st = this.st.share()
+    var wk = this.wk.share()
+    var out = this.tlsOut.share()
+    var ks = this.ks
+    this = this.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes())
+    if (tls13_close(st, wk, ks) == 0u64) {
+      wsTlsDrain(net, h, st, wk, out)
+    }
+  }
+  net.close(h)
+  this = wsStreamClosed()
+}

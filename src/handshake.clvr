@@ -1,0 +1,516 @@
+package clever_ws
+
+import std.base64.base64Decode
+import std.strings.{parseU64, stringBuilder}
+
+// Pure CleverLang RFC 6455 HTTP/1.1 WebSocket Upgrade handshake:
+// - ws:// and wss:// URL parser (default ports 80/443, path + query, IPv6)
+// - Client Upgrade request encoder & 101 Switching Protocols + Sec-WebSocket-Accept validator
+// - Server Upgrade request parser (case-insensitive headers) & 101 Switching Protocols encoder
+
+const WS_MAX_HANDSHAKE_BYTES: U64 = 16384u64
+
+@derive(Eq)
+data WsUrl(
+  val secure: Bool,
+  val host: String,
+  val port: U64,
+  val path: String
+)
+
+@derive(Eq)
+data WsHeader(
+  val name: String,
+  val value: String
+)
+
+@derive(Eq)
+data WsClientHandshakeResponse(
+  val statusCode: U64,
+  val protocol: String,
+  val headers: Buf<WsHeader>,
+  val consumedLen: U64
+)
+
+@derive(Eq)
+data WsServerHandshakeRequest(
+  val path: String,
+  val host: String,
+  val key: String,
+  val protocols: Buf<String>,
+  val headers: Buf<WsHeader>,
+  val consumedLen: U64
+)
+
+// ---- ASCII / byte utilities ---------------------------------------------------------------
+
+private fun asciiLower(c: U8): U8 {
+  if (c >= 65u8 && c <= 90u8) { return c + 32u8 }
+  c
+}
+
+private fun isAsciiWhitespace(c: U8): Bool =
+  c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8
+
+private fun hsSlice(b: &Bytes, from: U64, to: U64): Bytes {
+  val n = if (to > from) { to - from } else { 0u64 }
+  var out = Bytes.withCapacity(n)
+  var i = from
+  while (i < to && i < b.len) decreases (b.len - i) {
+    out.push(b[i])
+    i = i + 1u64
+  }
+  out
+}
+
+private fun hsTrimBytes(b: &Bytes, from: U64, to: U64): Bytes {
+  var s = from
+  var e = if (to <= b.len) { to } else { b.len }
+  while (s < e && isAsciiWhitespace(b[s])) decreases (e - s) {
+    s = s + 1u64
+  }
+  while (e > s && isAsciiWhitespace(b[e - 1u64])) decreases (e - s) {
+    e = e - 1u64
+  }
+  hsSlice(b, s, e)
+}
+
+private fun hsEqAsciiIgnoreCase(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (asciiLower(a[i]) != asciiLower(b[i])) { return false }
+  }
+  true
+}
+
+private fun hsStartsWithIgnoreCase(b: &Bytes, prefix: &Bytes): Bool {
+  if (b.len < prefix.len) { return false }
+  for (i in 0u64 until prefix.len) {
+    if (asciiLower(b[i]) != asciiLower(prefix[i])) { return false }
+  }
+  true
+}
+
+private fun hsFindByte(b: &Bytes, from: U64, to: U64, needle: U8): U64 {
+  var i = from
+  val limit = if (to <= b.len) { to } else { b.len }
+  while (i < limit) decreases (limit - i) {
+    if (b[i] == needle) { return i }
+    i = i + 1u64
+  }
+  limit
+}
+
+// Find the index right after `\r\n\r\n`, or 0 if not yet present.
+private fun hsFindHeaderEnd(b: &Bytes): U64 {
+  if (b.len < 4u64) { return 0u64 }
+  var i = 0u64
+  val limit = b.len - 3u64
+  while (i < limit) decreases (limit - i) {
+    if (b[i] == 13u8 && b[i + 1u64] == 10u8 && b[i + 2u64] == 13u8 && b[i + 3u64] == 10u8) {
+      return i + 4u64
+    }
+    i = i + 1u64
+  }
+  0u64
+}
+
+private fun hsFindCrlf(b: &Bytes, from: U64, limit: U64): U64 {
+  var i = from
+  while (i + 1u64 < limit && i + 1u64 < b.len) decreases (limit - i) {
+    if (b[i] == 13u8 && b[i + 1u64] == 10u8) { return i }
+    i = i + 1u64
+  }
+  limit
+}
+
+// Check if a comma-separated HTTP header value contains `token` (case-insensitive).
+private fun hsHeaderHasToken(headerVal: &String, token: &Bytes): Bool {
+  val b = headerVal.utf8
+  var pos = 0u64
+  while (pos < b.len) decreases (b.len - pos) {
+    val comma = hsFindByte(b, pos, b.len, 44u8)
+    val part = hsTrimBytes(b, pos, comma)
+    if (hsEqAsciiIgnoreCase(part, token)) { return true }
+    pos = if (comma < b.len) { comma + 1u64 } else { b.len }
+  }
+  false
+}
+
+private fun hsSplitCommaTokens(headerVal: &String): Buf<String> {
+  var out = Buf<String>()
+  val b = headerVal.utf8
+  var pos = 0u64
+  while (pos < b.len) decreases (b.len - pos) {
+    val comma = hsFindByte(b, pos, b.len, 44u8)
+    val part = hsTrimBytes(b, pos, comma)
+    if (part.len > 0u64) {
+      val s = String.fromUtf8(part)
+      if (s != null) { out.push(s) }
+    }
+    pos = if (comma < b.len) { comma + 1u64 } else { b.len }
+  }
+  out
+}
+
+private fun hsContainsColon(s: &String): Bool {
+  val b = s.utf8
+  for (i in 0u64 until b.len) {
+    if (b[i] == 58u8) { return true }
+  }
+  false
+}
+
+// Case-insensitive lookup of a header value by name in `headers`.
+fun findHeader(headers: &Buf<WsHeader>, name: &String): String? {
+  val needle = name.utf8
+  for (i in 0u64 until headers.len) {
+    if (hsEqAsciiIgnoreCase(headers[i].name.utf8, needle)) {
+      return headers[i].value.share()
+    }
+  }
+  null
+}
+
+// ---- URL parser (ws:// and wss://) --------------------------------------------------------
+
+// Parse a WebSocket URL:
+//   ws://host[:port][/path][?query]
+//   wss://host[:port][/path][?query]
+// Supports IPv4, hostnames, and bracketed IPv6 (`ws://[::1]:8080/chat?room=1`).
+fun parseWsUrl(url: &String): Result<WsUrl, String> {
+  val b = url.utf8
+  var secure = false
+  var pos = 0u64
+  if (hsStartsWithIgnoreCase(b, b"ws://")) {
+    secure = false
+    pos = 5u64
+  } else if (hsStartsWithIgnoreCase(b, b"wss://")) {
+    secure = true
+    pos = 6u64
+  } else {
+    return Err("WebSocket URL must start with ws:// or wss://")
+  }
+
+  // Strip any #fragment per RFC 6455 §3
+  val fragIdx = hsFindByte(b, pos, b.len, 35u8)
+  val effectiveEnd = fragIdx
+
+  // Find start of path '/' or query '?'
+  val slashIdx = hsFindByte(b, pos, effectiveEnd, 47u8)
+  val qIdx = hsFindByte(b, pos, effectiveEnd, 63u8)
+  val authEnd = if (slashIdx < qIdx) { slashIdx } else { qIdx }
+
+  if (pos >= authEnd) {
+    return Err("missing host in WebSocket URL")
+  }
+
+  var host = ""
+  var port = if (secure) { 443u64 } else { 80u64 }
+
+  if (b[pos] == 91u8) {
+    // Bracketed IPv6 host: [::1] or [::1]:8080
+    val closeBracket = hsFindByte(b, pos + 1u64, authEnd, 93u8)
+    if (closeBracket >= authEnd) {
+      return Err("unterminated IPv6 host bracket in WebSocket URL")
+    }
+    val hostRaw = hsSlice(b, pos + 1u64, closeBracket)
+    if (hostRaw.len == 0u64) {
+      return Err("empty IPv6 host in WebSocket URL")
+    }
+    host = String.fromUtf8(hostRaw) ?: return Err("invalid UTF-8 in host")
+    if (closeBracket + 1u64 < authEnd) {
+      if (b[closeBracket + 1u64] != 58u8) {
+        return Err("unexpected character after IPv6 host bracket")
+      }
+      val portRaw = hsSlice(b, closeBracket + 2u64, authEnd)
+      if (portRaw.len == 0u64) { return Err("empty port in WebSocket URL") }
+      val portStr = String.fromUtf8(portRaw) ?: return Err("invalid port")
+      val pr = parseU64(portStr, 10u32)
+      port = when (pr) {
+        is Ok -> pr.value
+        is Err -> return Err("invalid port number: $portStr")
+      }
+      if (port == 0u64 || port > 65535u64) { return Err("port out of range: $port") }
+    }
+  } else {
+    val colonIdx = hsFindByte(b, pos, authEnd, 58u8)
+    val hostRaw = hsSlice(b, pos, colonIdx)
+    if (hostRaw.len == 0u64) { return Err("empty host in WebSocket URL") }
+    host = String.fromUtf8(hostRaw) ?: return Err("invalid UTF-8 in host")
+    if (colonIdx < authEnd) {
+      val portRaw = hsSlice(b, colonIdx + 1u64, authEnd)
+      if (portRaw.len == 0u64) { return Err("empty port in WebSocket URL") }
+      val portStr = String.fromUtf8(portRaw) ?: return Err("invalid port")
+      val pr = parseU64(portStr, 10u32)
+      port = when (pr) {
+        is Ok -> pr.value
+        is Err -> return Err("invalid port number: $portStr")
+      }
+      if (port == 0u64 || port > 65535u64) { return Err("port out of range: $port") }
+    }
+  }
+
+  var path = "/"
+  if (authEnd < effectiveEnd) {
+    val restRaw = hsSlice(b, authEnd, effectiveEnd)
+    val restStr = String.fromUtf8(restRaw) ?: return Err("invalid UTF-8 in URL path/query")
+    path = if (b[authEnd] == 47u8) { restStr } else { "/$restStr" }
+  }
+
+  Ok(WsUrl(secure, host, port, path))
+}
+
+// Format the HTTP Host header value for `url` (omitting default port 80/443).
+fun formatHostHeader(url: &WsUrl): String {
+  var sb = stringBuilder()
+  val isV6 = hsContainsColon(url.host)
+  if (isV6) { sb.add("[") }
+  sb.add(url.host)
+  if (isV6) { sb.add("]") }
+  val defaultPort = if (url.secure) { 443u64 } else { 80u64 }
+  if (url.port != defaultPort) {
+    sb.add(":")
+    sb.addU64(url.port)
+  }
+  sb.build()
+}
+
+// ---- Client Upgrade request encoder & response validator ----------------------------------
+
+// Encode a client HTTP/1.1 WebSocket Upgrade request (RFC 6455 §4.1).
+fun encodeClientHandshake(
+  url: &WsUrl,
+  secWsKey: &String,
+  protocols: &Buf<String>,
+  extraHeaders: &Buf<WsHeader>
+): Bytes {
+  var sb = stringBuilder()
+  sb.add("GET ")
+  if (url.path.utf8.len > 0u64) {
+    sb.add(url.path)
+  } else {
+    sb.add("/")
+  }
+  sb.add(" HTTP/1.1\r\n")
+  sb.add("Host: ")
+  sb.add(formatHostHeader(url))
+  sb.add("\r\n")
+  sb.add("Upgrade: websocket\r\n")
+  sb.add("Connection: Upgrade\r\n")
+  sb.add("Sec-WebSocket-Key: ")
+  sb.add(secWsKey)
+  sb.add("\r\n")
+  sb.add("Sec-WebSocket-Version: 13\r\n")
+  if (protocols.len > 0u64) {
+    sb.add("Sec-WebSocket-Protocol: ")
+    for (i in 0u64 until protocols.len) {
+      if (i > 0u64) { sb.add(", ") }
+      sb.add(protocols[i])
+    }
+    sb.add("\r\n")
+  }
+  for (i in 0u64 until extraHeaders.len) {
+    val h = extraHeaders[i].share()
+    sb.add(h.name)
+    sb.add(": ")
+    sb.add(h.value)
+    sb.add("\r\n")
+  }
+  sb.add("\r\n")
+  sb.build().utf8
+}
+
+// Parse header lines starting at `start` up to `headerEnd - 2`.
+private fun parseHttpHeaders(raw: &Bytes, start: U64, endExcl: U64): Result<Buf<WsHeader>, String> {
+  var headers = Buf<WsHeader>()
+  var pos = start
+  while (pos < endExcl) decreases (endExcl - pos) {
+    val lineEnd = hsFindCrlf(raw, pos, endExcl)
+    if (lineEnd == pos) { break }
+    val colon = hsFindByte(raw, pos, lineEnd, 58u8)
+    if (colon >= lineEnd) {
+      return Err("malformed HTTP header line (missing ':')")
+    }
+    val nameBytes = hsTrimBytes(raw, pos, colon)
+    val valBytes = hsTrimBytes(raw, colon + 1u64, lineEnd)
+    val name = String.fromUtf8(nameBytes) ?: return Err("invalid UTF-8 in HTTP header name")
+    val value = String.fromUtf8(valBytes) ?: return Err("invalid UTF-8 in HTTP header value")
+    headers.push(WsHeader(name, value))
+    pos = if (lineEnd + 2u64 <= endExcl) { lineEnd + 2u64 } else { endExcl }
+  }
+  Ok(headers)
+}
+
+// Parse and validate the server's HTTP/1.1 `101 Switching Protocols` response (RFC 6455 §4.1).
+// Returns `Ok(null)` when `\r\n\r\n` has not yet arrived.
+fun parseAndValidateServerResponse(
+  raw: &Bytes,
+  expectedKey: &String
+): Result<WsClientHandshakeResponse?, String> {
+  val headerEnd = hsFindHeaderEnd(raw)
+  if (headerEnd == 0u64) {
+    if (raw.len > WS_MAX_HANDSHAKE_BYTES) {
+      return Err("server handshake response exceeds maximum header size")
+    }
+    return Ok(null)
+  }
+
+  val statusLineEnd = hsFindCrlf(raw, 0u64, headerEnd)
+  val sp1 = hsFindByte(raw, 0u64, statusLineEnd, 32u8)
+  if (sp1 >= statusLineEnd) {
+    return Err("malformed HTTP response status line")
+  }
+  val versionBytes = hsSlice(raw, 0u64, sp1)
+  if (!hsEqAsciiIgnoreCase(versionBytes, b"HTTP/1.1")) {
+    return Err("unsupported HTTP version in WebSocket response")
+  }
+  val sp2 = hsFindByte(raw, sp1 + 1u64, statusLineEnd, 32u8)
+  val codeRaw = hsSlice(raw, sp1 + 1u64, sp2)
+  val codeStr = String.fromUtf8(codeRaw) ?: return Err("invalid HTTP status code")
+  val pr = parseU64(codeStr, 10u32)
+  val statusCode = when (pr) {
+    is Ok -> pr.value
+    is Err -> return Err("non-numeric HTTP status code: $codeStr")
+  }
+  if (statusCode != 101u64) {
+    return Err("expected HTTP 101 Switching Protocols, got $statusCode")
+  }
+
+  val headersRes = parseHttpHeaders(raw, statusLineEnd + 2u64, headerEnd - 2u64)
+  val headers = when (headersRes) {
+    is Ok -> headersRes.value.share()
+    is Err -> return Err(headersRes.error.share())
+  }
+
+  val upg = findHeader(headers, "Upgrade") ?: return Err("missing Upgrade header in server response")
+  if (!hsHeaderHasToken(upg, b"websocket")) {
+    return Err("invalid Upgrade header in server response: $upg")
+  }
+
+  val conn = findHeader(headers, "Connection") ?: return Err("missing Connection header in server response")
+  if (!hsHeaderHasToken(conn, b"upgrade")) {
+    return Err("invalid Connection header in server response: $conn")
+  }
+
+  val accept = findHeader(headers, "Sec-WebSocket-Accept")
+    ?: return Err("missing Sec-WebSocket-Accept header in server response")
+  val expectedAccept = computeAcceptKey(expectedKey)
+  if (accept != expectedAccept) {
+    return Err("Sec-WebSocket-Accept mismatch: expected $expectedAccept, got $accept")
+  }
+
+  val proto = findHeader(headers, "Sec-WebSocket-Protocol") ?: ""
+  Ok(WsClientHandshakeResponse(statusCode, proto, headers, headerEnd))
+}
+
+// ---- Server Upgrade request parser & response encoder -------------------------------------
+
+// Parse and validate a client's HTTP/1.1 WebSocket Upgrade request (RFC 6455 §4.2.1).
+// Returns `Ok(null)` when `\r\n\r\n` has not yet arrived.
+fun parseClientUpgradeRequest(raw: &Bytes): Result<WsServerHandshakeRequest?, String> {
+  val headerEnd = hsFindHeaderEnd(raw)
+  if (headerEnd == 0u64) {
+    if (raw.len > WS_MAX_HANDSHAKE_BYTES) {
+      return Err("client handshake request exceeds maximum header size")
+    }
+    return Ok(null)
+  }
+
+  val reqLineEnd = hsFindCrlf(raw, 0u64, headerEnd)
+  val sp1 = hsFindByte(raw, 0u64, reqLineEnd, 32u8)
+  if (sp1 >= reqLineEnd) { return Err("malformed HTTP request line") }
+  val methodBytes = hsSlice(raw, 0u64, sp1)
+  if (methodBytes != b"GET") {
+    return Err("WebSocket handshake requires HTTP GET method")
+  }
+
+  val sp2 = hsFindByte(raw, sp1 + 1u64, reqLineEnd, 32u8)
+  if (sp2 >= reqLineEnd) { return Err("malformed HTTP request line (missing HTTP version)") }
+  val targetBytes = hsSlice(raw, sp1 + 1u64, sp2)
+  if (targetBytes.len == 0u64) { return Err("empty request target in WebSocket handshake") }
+  val path = String.fromUtf8(targetBytes) ?: return Err("invalid UTF-8 in request target")
+
+  val verBytes = hsTrimBytes(raw, sp2 + 1u64, reqLineEnd)
+  if (!hsEqAsciiIgnoreCase(verBytes, b"HTTP/1.1")) {
+    return Err("WebSocket handshake requires HTTP/1.1")
+  }
+
+  val headersRes = parseHttpHeaders(raw, reqLineEnd + 2u64, headerEnd - 2u64)
+  val headers = when (headersRes) {
+    is Ok -> headersRes.value.share()
+    is Err -> return Err(headersRes.error.share())
+  }
+
+  val host = findHeader(headers, "Host") ?: return Err("missing Host header")
+  if (host.utf8.len == 0u64) { return Err("empty Host header") }
+
+  val upg = findHeader(headers, "Upgrade") ?: return Err("missing Upgrade header")
+  if (!hsHeaderHasToken(upg, b"websocket")) {
+    return Err("invalid Upgrade header: $upg")
+  }
+
+  val conn = findHeader(headers, "Connection") ?: return Err("missing Connection header")
+  if (!hsHeaderHasToken(conn, b"upgrade")) {
+    return Err("invalid Connection header: $conn")
+  }
+
+  val ver = findHeader(headers, "Sec-WebSocket-Version") ?: return Err("missing Sec-WebSocket-Version header")
+  if (ver != "13") {
+    return Err("unsupported Sec-WebSocket-Version: $ver (expected 13)")
+  }
+
+  val key = findHeader(headers, "Sec-WebSocket-Key") ?: return Err("missing Sec-WebSocket-Key header")
+  val decodedKey = base64Decode(key.utf8) ?: return Err("invalid base64 in Sec-WebSocket-Key")
+  if (decodedKey.len != 16u64) {
+    return Err("Sec-WebSocket-Key must decode to 16 bytes, got ${decodedKey.len}")
+  }
+
+  val protoHeader = findHeader(headers, "Sec-WebSocket-Protocol")
+  val protocols = if (protoHeader != null) { hsSplitCommaTokens(protoHeader) } else { Buf<String>() }
+
+  Ok(WsServerHandshakeRequest(path, host, key, protocols, headers, headerEnd))
+}
+
+// Encode a server HTTP/1.1 `101 Switching Protocols` response (RFC 6455 §4.2.2).
+fun encodeServerHandshakeResponse(
+  secWsKey: &String,
+  selectedProtocol: &String,
+  extraHeaders: &Buf<WsHeader>
+): Bytes {
+  val accept = computeAcceptKey(secWsKey)
+  var sb = stringBuilder()
+  sb.add("HTTP/1.1 101 Switching Protocols\r\n")
+  sb.add("Upgrade: websocket\r\n")
+  sb.add("Connection: Upgrade\r\n")
+  sb.add("Sec-WebSocket-Accept: ")
+  sb.add(accept)
+  sb.add("\r\n")
+  if (selectedProtocol.utf8.len > 0u64) {
+    sb.add("Sec-WebSocket-Protocol: ")
+    sb.add(selectedProtocol)
+    sb.add("\r\n")
+  }
+  for (i in 0u64 until extraHeaders.len) {
+    val h = extraHeaders[i].share()
+    sb.add(h.name)
+    sb.add(": ")
+    sb.add(h.value)
+    sb.add("\r\n")
+  }
+  sb.add("\r\n")
+  sb.build().utf8
+}
+
+// Encode an HTTP/1.1 400 Bad Request response for rejected WebSocket upgrades.
+fun encodeHttpBadRequest(reason: &String): Bytes {
+  var sb = stringBuilder()
+  sb.add("HTTP/1.1 400 Bad Request\r\n")
+  sb.add("Connection: close\r\n")
+  sb.add("Content-Type: text/plain\r\n")
+  sb.add("Content-Length: ")
+  sb.addU64(reason.utf8.len)
+  sb.add("\r\n\r\n")
+  sb.add(reason)
+  sb.build().utf8
+}

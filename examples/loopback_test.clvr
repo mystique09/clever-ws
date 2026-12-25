@@ -1,0 +1,288 @@
+import clever_ws.*
+
+// End-to-end TCP loopback integration test for `clever-ws`:
+// Exercises real OS TCP sockets for full RFC 6455 client <-> server WebSocket exchange:
+// 1. RFC 6455 §1.3 Sec-WebSocket-Accept test vector
+// 2. Ephemeral loopback WsServer + WsClient HTTP/1.1 Upgrade handshake + subprotocol negotiation
+// 3. UTF-8 Text message echo (including multibyte Unicode)
+// 4. Binary message echo
+// 5. 16-bit extended payload length (200B & 4096B)
+// 6. 64-bit extended payload length (70,000B > 65,535B)
+// 7. Fragmented multi-frame Text & Binary messages with interleaved Ping frame
+// 8. Ping -> automatic Pong reply (autoPong)
+// 9. RFC 6455 Close handshake (client Close -> server auto-echo Close)
+
+private fun fail(out: &mut Out, msg: &String): U64 {
+  out.write(b"FAIL: ")
+  out.write(msg.utf8)
+  out.write(b"\n")
+  1u64
+}
+
+private fun pass(out: &mut Out, msg: &String) {
+  out.write(b"PASS: ")
+  out.write(msg.utf8)
+  out.write(b"\n")
+}
+
+private fun makePattern(len: U64, seed: U8): Bytes {
+  var b = Bytes.zeros(len)
+  for (i in 0u64 until len) {
+    b[i] = ((i * 31u64 + seed.toU64()) & 0xffu64).truncU8()
+  }
+  b
+}
+
+private fun runLoopbackSuite(net: &mut Net, rng: &mut Rng, out: &mut Out): U64 {
+  // 1. RFC 6455 §1.3 accept key check
+  val acceptVec = computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==")
+  if (acceptVec != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") {
+    return fail(out, "RFC 6455 accept key mismatch: got $acceptVec")
+  }
+  pass(out, "RFC 6455 §1.3 Sec-WebSocket-Accept exact vector")
+
+  // 2. Bind server on ephemeral loopback port (127.0.0.1:0)
+  var srvProtos = Buf<String>()
+  srvProtos.push("chat.v1")
+  val srvCfg = defaultWsConfig().withProtocols(srvProtos).withIoTimeoutMs(5000u64)
+
+  val srvRes = wsListenWith(net, 0u64, srvCfg)
+  var server = when (srvRes) {
+    is Ok -> srvRes.value.share()
+    is Err -> return fail(out, "wsListenWith failed: ${srvRes.error}")
+  }
+  val port = server.port
+  pass(out, "WsServer listening on 127.0.0.1:$port")
+
+  // 3. Full HTTP/1.1 Upgrade handshake over real TCP loopback
+  var cliProtos = Buf<String>()
+  cliProtos.push("proto.v0")
+  cliProtos.push("chat.v1")
+  val cliCfg = defaultWsConfig().withProtocols(cliProtos).withIoTimeoutMs(5000u64)
+  val url = WsUrl(false, "127.0.0.1", port, "/echo?room=42")
+
+  val startRes = wsConnectStart(net, rng, url, cliCfg)
+  val pending = when (startRes) {
+    is Ok -> startRes.value.share()
+    is Err -> {
+      server.close(net)
+      return fail(out, "wsConnectStart failed: ${startRes.error}")
+    }
+  }
+
+  val accRes = wsAccept(server, net)
+  var srvConn = when (accRes) {
+    is Ok -> accRes.value.share()
+    is Err -> {
+      var st = pending.stream.share()
+      st.close(net)
+      server.close(net)
+      return fail(out, "wsAccept failed: ${accRes.error}")
+    }
+  }
+
+  val finRes = wsConnectFinish(pending, net)
+  var cliConn = when (finRes) {
+    is Ok -> finRes.value.share()
+    is Err -> {
+      srvConn.close(net)
+      server.close(net)
+      return fail(out, "wsConnectFinish failed: ${finRes.error}")
+    }
+  }
+
+  if (cliConn.protocol != "chat.v1" || srvConn.protocol != "chat.v1" || srvConn.requestPath != "/echo?room=42") {
+    cliConn.close(net)
+    srvConn.close(net)
+    server.close(net)
+    return fail(out, "handshake metadata mismatch (proto=${cliConn.protocol}, path=${srvConn.requestPath})")
+  }
+  pass(out, "HTTP/1.1 101 Upgrade handshake + subprotocol chat.v1 over TCP loopback")
+
+  // 4. UTF-8 Text echo (client -> server -> client)
+  val textMsg = "Hello RFC 6455 WebSocket from CleverLang!"
+  val s1 = cliConn.sendText(net, rng, textMsg)
+  when (s1) {
+    is Ok -> {}
+    is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "client sendText: ${s1.error}") }
+  }
+  val r1 = srvConn.recvMessage(net, rng)
+  val srvGotText = when (r1) {
+    is Ok -> r1.value.share()
+    is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "server recvText: ${r1.error}") }
+  }
+  if (srvGotText != WsMessage.Text(textMsg.share())) {
+    cliConn.close(net); srvConn.close(net); server.close(net)
+    return fail(out, "server text echo mismatch")
+  }
+  val s1b = srvConn.sendText(net, rng, textMsg)
+  when (s1b) {
+    is Ok -> {}
+    is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "server sendText: ${s1b.error}") }
+  }
+  val r1b = cliConn.recvMessage(net, rng)
+  val cliGotText = when (r1b) {
+    is Ok -> r1b.value.share()
+    is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "client recvText: ${r1b.error}") }
+  }
+  if (cliGotText != WsMessage.Text(textMsg.share())) {
+    cliConn.close(net); srvConn.close(net); server.close(net)
+    return fail(out, "client text echo mismatch")
+  }
+  pass(out, "UTF-8 Text message bidirectional echo")
+
+  // 5. Binary message echo (short + 16-bit 200B + 16-bit 4096B)
+  val binSmall = b"\x00\x01\x02\xde\xad\xbe\xef\xff"
+  val bin200 = makePattern(200u64, 17u8)
+  val bin4096 = makePattern(4096u64, 99u8)
+  var bins = Buf<Bytes>()
+  bins.push(binSmall)
+  bins.push(bin200)
+  bins.push(bin4096)
+
+  for (bi in 0u64 until bins.len) {
+    val payload = bins[bi].share()
+    val cs = cliConn.sendBinary(net, rng, payload)
+    when (cs) {
+      is Ok -> {}
+      is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "client sendBinary: ${cs.error}") }
+    }
+    val sr = srvConn.recvMessage(net, rng)
+    val sMsg = when (sr) {
+      is Ok -> sr.value.share()
+      is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "server recvBinary: ${sr.error}") }
+    }
+    if (sMsg != WsMessage.Binary(payload.share())) {
+      cliConn.close(net); srvConn.close(net); server.close(net)
+      return fail(out, "server binary mismatch at idx $bi")
+    }
+    val ss = srvConn.sendBinary(net, rng, payload)
+    when (ss) {
+      is Ok -> {}
+      is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "server sendBinary: ${ss.error}") }
+    }
+    val cr = cliConn.recvMessage(net, rng)
+    val cMsg = when (cr) {
+      is Ok -> cr.value.share()
+      is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "client recvBinary: ${cr.error}") }
+    }
+    if (cMsg != WsMessage.Binary(payload.share())) {
+      cliConn.close(net); srvConn.close(net); server.close(net)
+      return fail(out, "client binary mismatch at idx $bi")
+    }
+  }
+  pass(out, "Binary echo (8B 7-bit, 200B & 4096B 16-bit extended lengths)")
+
+  // 6. Large 64-bit extended payload (70,000 bytes > 65,535 bytes)
+  val bigPayload = makePattern(70000u64, 42u8)
+  val bs = cliConn.sendBinary(net, rng, bigPayload)
+  when (bs) {
+    is Ok -> {}
+    is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "client sendBinary 70KB: ${bs.error}") }
+  }
+  val br = srvConn.recvMessage(net, rng)
+  val bigGot = when (br) {
+    is Ok -> br.value.share()
+    is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "server recvBinary 70KB: ${br.error}") }
+  }
+  if (bigGot != WsMessage.Binary(bigPayload.share())) {
+    cliConn.close(net); srvConn.close(net); server.close(net)
+    return fail(out, "70KB 64-bit frame payload mismatch")
+  }
+  pass(out, "Large 70,000B 64-bit extended-length frame roundtrip")
+
+  // 7. Fragmented multi-frame Text + Binary messages with interleaved Ping
+  val fragText = "Fragmented WebSocket message split across multiple continuation frames!"
+  val fs1 = cliConn.sendFrame(net, rng, false, OP_TEXT, b"Fragmented WebSocket ")
+  val fsPing = cliConn.sendPing(net, rng, b"mid-frag-ping")
+  val fs2 = cliConn.sendFrame(net, rng, false, OP_CONT, b"message split across ")
+  val fs3 = cliConn.sendFrame(net, rng, true, OP_CONT, b"multiple continuation frames!")
+  val fragSendOk = (when (fs1) { is Ok -> true; is Err -> false }) &&
+    (when (fsPing) { is Ok -> true; is Err -> false }) &&
+    (when (fs2) { is Ok -> true; is Err -> false }) &&
+    (when (fs3) { is Ok -> true; is Err -> false })
+  if (!fragSendOk) {
+    cliConn.close(net); srvConn.close(net); server.close(net)
+    return fail(out, "failed sending fragmented frames with interleaved ping")
+  }
+
+  // Server has autoPong=true: it automatically replies Pong("mid-frag-ping") while reassembling Text!
+  val fr = srvConn.recvMessage(net, rng)
+  val fragGot = when (fr) {
+    is Ok -> fr.value.share()
+    is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "server recvFragmented: ${fr.error}") }
+  }
+  if (fragGot != WsMessage.Text(fragText)) {
+    cliConn.close(net); srvConn.close(net); server.close(net)
+    return fail(out, "reassembled fragmented text mismatch")
+  }
+
+  // Client receives the auto-generated Pong from the interleaved Ping!
+  val pr = cliConn.recvMessage(net, rng)
+  val pongGot = when (pr) {
+    is Ok -> pr.value.share()
+    is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "client recvPong: ${pr.error}") }
+  }
+  if (pongGot != WsMessage.Pong(b"mid-frag-ping")) {
+    cliConn.close(net); srvConn.close(net); server.close(net)
+    return fail(out, "expected auto-replied Pong('mid-frag-ping')")
+  }
+
+  // Also exercise sendFragmentedBinary helper (server -> client)
+  val fragBin = makePattern(500u64, 7u8)
+  val fbs = srvConn.sendFragmentedBinary(net, rng, fragBin, 64u64)
+  when (fbs) {
+    is Ok -> {}
+    is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "sendFragmentedBinary: ${fbs.error}") }
+  }
+  val fbr = cliConn.recvMessage(net, rng)
+  val fragBinGot = when (fbr) {
+    is Ok -> fbr.value.share()
+    is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "client recvFragmentedBinary: ${fbr.error}") }
+  }
+  if (fragBinGot != WsMessage.Binary(fragBin.share())) {
+    cliConn.close(net); srvConn.close(net); server.close(net)
+    return fail(out, "reassembled fragmented binary mismatch")
+  }
+  pass(out, "Fragmented Text/Binary reassembly + interleaved Ping -> auto-Pong")
+
+  // 8. RFC 6455 Close handshake
+  val cls = cliConn.sendClose(net, rng, CLOSE_NORMAL, "goodbye")
+  when (cls) {
+    is Ok -> {}
+    is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "client sendClose: ${cls.error}") }
+  }
+  val srvCloseRes = srvConn.recvMessage(net, rng)
+  val srvClose = when (srvCloseRes) {
+    is Ok -> srvCloseRes.value.share()
+    is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "server recvClose: ${srvCloseRes.error}") }
+  }
+  if (srvClose != WsMessage.Close(CLOSE_NORMAL, "goodbye")) {
+    cliConn.close(net); srvConn.close(net); server.close(net)
+    return fail(out, "server did not receive Close(1000, 'goodbye')")
+  }
+  val cliCloseRes = cliConn.recvMessage(net, rng)
+  val cliClose = when (cliCloseRes) {
+    is Ok -> cliCloseRes.value.share()
+    is Err -> { cliConn.close(net); srvConn.close(net); server.close(net); return fail(out, "client recvClose echo: ${cliCloseRes.error}") }
+  }
+  if (cliClose != WsMessage.Close(CLOSE_NORMAL, "")) {
+    cliConn.close(net); srvConn.close(net); server.close(net)
+    return fail(out, "client did not receive echoed Close(1000, '')")
+  }
+  pass(out, "RFC 6455 Close handshake (1000 Normal Closure)")
+
+  cliConn.close(net)
+  srvConn.close(net)
+  server.close(net)
+
+  out.write(b"ALL WEBSOCKET LOOPBACK TESTS PASSED!\n")
+  0u64
+}
+
+fun main(io: Io): U64 {
+  var net = io.net
+  var rng = io.rng
+  var out = io.out
+  runLoopbackSuite(net, rng, out)
+}

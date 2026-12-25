@@ -1,0 +1,117 @@
+package clever_ws
+
+import std.base64.base64Encode
+
+// Pure CleverLang RFC 3174 SHA-1 and RFC 6455 Sec-WebSocket-Accept key derivation.
+
+const WS_ACCEPT_GUID: String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+private inline fun sha1Rotl32(x: U32, n: U32): U32 =
+  (x << (n & 31u32)) | (x >> ((32u32 - n) & 31u32))
+
+// Compute the 20-byte RFC 3174 SHA-1 digest of `msg`.
+fun sha1Bytes(msg: &Bytes): Bytes {
+  val bitLen = msg.len * 8u64
+  var padded = Bytes.withCapacity(msg.len + 72u64)
+  padded.append(msg)
+  padded.push(0x80u8)
+  while (padded.len % 64u64 != 56u64) decreases (64u64 - ((padded.len + 8u64) % 64u64)) {
+    padded.push(0u8)
+  }
+  for (i in 0u64 until 8u64) {
+    val shift = (7u64 - i) * 8u64
+    padded.push(((bitLen >> shift) & 0xffu64).truncU8())
+  }
+
+  var h0 = 0x67452301u32
+  var h1 = 0xefcdab89u32
+  var h2 = 0x98badcfeu32
+  var h3 = 0x10325476u32
+  var h4 = 0xc3d2e1f0u32
+
+  val blocks = padded.len / 64u64
+  for (blk in 0u64 until blocks) {
+    val base = blk * 64u64
+    var w: Array<U32, 80> = [0u32; 80]
+    for (t in 0u64 until 16u64) {
+      val o = base + t * 4u64
+      w[t] = (padded[o].toU32() << 24) |
+        (padded[o + 1u64].toU32() << 16) |
+        (padded[o + 2u64].toU32() << 8) |
+        padded[o + 3u64].toU32()
+    }
+    for (t in 16u64 until 80u64) {
+      w[t] = sha1Rotl32(w[t - 3u64] ^ w[t - 8u64] ^ w[t - 14u64] ^ w[t - 16u64], 1u32)
+    }
+
+    var a = h0
+    var b = h1
+    var c = h2
+    var d = h3
+    var e = h4
+
+    for (t in 0u64 until 80u64) {
+      var f = 0u32
+      var k = 0u32
+      if (t < 20u64) {
+        f = (b & c) | ((~b) & d)
+        k = 0x5a827999u32
+      } else if (t < 40u64) {
+        f = b ^ c ^ d
+        k = 0x6ed9eba1u32
+      } else if (t < 60u64) {
+        f = (b & c) | (b & d) | (c & d)
+        k = 0x8f1bbcdcu32
+      } else {
+        f = b ^ c ^ d
+        k = 0xca62c1d6u32
+      }
+      val temp = sha1Rotl32(a, 5u32) +% f +% e +% k +% w[t]
+      e = d
+      d = c
+      c = sha1Rotl32(b, 30u32)
+      b = a
+      a = temp
+    }
+
+    h0 = h0 +% a
+    h1 = h1 +% b
+    h2 = h2 +% c
+    h3 = h3 +% d
+    h4 = h4 +% e
+  }
+
+  val words: Array<U32, 5> = [h0, h1, h2, h3, h4]
+  var out = Bytes.withCapacity(20u64)
+  for (wi in 0u64 until 5u64) {
+    val v = words[wi]
+    out.push(((v >> 24) & 0xffu32).truncU8())
+    out.push(((v >> 16) & 0xffu32).truncU8())
+    out.push(((v >> 8) & 0xffu32).truncU8())
+    out.push((v & 0xffu32).truncU8())
+  }
+  out
+}
+
+// Compute the lowercase 40-char hexadecimal RFC 3174 SHA-1 digest of `msg`.
+fun sha1Hex(msg: &Bytes): String {
+  val digest = sha1Bytes(msg)
+  val hex = b"0123456789abcdef"
+  var out = Bytes.withCapacity(40u64)
+  for (i in 0u64 until digest.len) {
+    val v = digest[i]
+    out.push(hex[(v >> 4).toU64()])
+    out.push(hex[(v & 0x0fu8).toU64()])
+  }
+  String(out)
+}
+
+// RFC 6455 §1.3 / §4.2.2: base64(SHA-1(secWsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")).
+fun computeAcceptKey(secWsKey: &String): String {
+  val guidBytes = WS_ACCEPT_GUID.utf8
+  var combined = Bytes.withCapacity(secWsKey.utf8.len + guidBytes.len)
+  combined.append(secWsKey.utf8)
+  combined.append(guidBytes)
+  val digest = sha1Bytes(combined)
+  base64Encode(digest)
+}

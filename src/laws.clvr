@@ -1,0 +1,423 @@
+package clever_ws
+
+// Comprehensive property-based and deterministic RFC 3174 / RFC 6455 specification laws.
+
+// ---- RFC 3174 / FIPS 180-4 SHA-1 & RFC 6455 §1.3 Sec-WebSocket-Accept ---------------------
+
+law sha1_rfc3174_empty():
+  sha1Hex(b"") == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+
+law sha1_rfc3174_abc():
+  sha1Hex(b"abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+
+law sha1_rfc3174_448bit():
+  sha1Hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+    "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+
+law sha1_fips180_4_multiblock():
+  sha1Hex(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu") ==
+    "a49b2446a02c645bf419f995b67091253a04a259"
+
+law sha1_digest_always_20_bytes(msg: Bytes):
+  sha1Bytes(msg).len == 20u64
+
+// Official RFC 6455 §1.3 handshake key verification vector.
+law rfc6455_sec_websocket_accept_vector():
+  computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+// ---- XOR Masking involution (RFC 6455 §5.3) -----------------------------------------------
+
+law frame_mask_involution(payload: Bytes, k0: U8, k1: U8, k2: U8, k3: U8): {
+  val key: Array<U8, 4> = [k0, k1, k2, k3]
+  val masked = applyMask(payload, key)
+  val unmasked = applyMask(masked, key)
+  masked.len == payload.len && unmasked == payload
+}
+
+// ---- Frame encoding & decoding roundtrips (7-bit, 16-bit, 64-bit) -------------------------
+
+law frame_roundtrip_arbitrary(payload: Bytes, fin: Bool, masked: Bool, k0: U8, k1: U8, k2: U8, k3: U8): {
+  val key: Array<U8, 4> = if (masked) { [k0, k1, k2, k3] } else { [0u8; 4] }
+  val f = WsFrame(fin, OP_BINARY, masked, key, payload)
+  val wire = encodeFrame(f)
+  val dec = tryDecodeFrame(wire, 0u64, WS_DEFAULT_MAX_FRAME_LEN)
+  when (dec) {
+    is WsFrameDecodeResult.Frame ->
+      dec.nextPos == wire.len && dec.frame == f
+    else -> false
+  }
+}
+
+law frame_roundtrip_7bit_boundary(): {
+  var p = Bytes.zeros(125u64)
+  for (i in 0u64 until 125u64) { p[i] = (i % 251u64).truncU8() }
+  val key: Array<U8, 4> = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+  val wire = encodeMaskedFrame(true, OP_BINARY, key, p)
+  val dec = tryDecodeFrame(wire, 0u64, WS_DEFAULT_MAX_FRAME_LEN)
+  val headerOk = wire.len == 2u64 + 4u64 + 125u64 && (wire[1u64] & 0x7fu8) == 125u8
+  when (dec) {
+    is WsFrameDecodeResult.Frame ->
+      headerOk && dec.nextPos == wire.len && dec.frame.payload == p && dec.frame.masked
+    else -> false
+  }
+}
+
+law frame_roundtrip_16bit_200b(): {
+  var p = Bytes.zeros(200u64)
+  for (i in 0u64 until 200u64) { p[i] = ((i * 7u64 + 3u64) & 0xffu64).truncU8() }
+  val key: Array<U8, 4> = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+  val wire = encodeMaskedFrame(true, OP_BINARY, key, p)
+  val dec = tryDecodeFrame(wire, 0u64, WS_DEFAULT_MAX_FRAME_LEN)
+  val headerOk = wire.len == 4u64 + 4u64 + 200u64 && (wire[1u64] & 0x7fu8) == 126u8
+  when (dec) {
+    is WsFrameDecodeResult.Frame ->
+      headerOk && dec.nextPos == wire.len && dec.frame.payload == p && dec.frame.fin
+    else -> false
+  }
+}
+
+// Verify 64-bit extended payload length (len7 == 127) decoding cleanly on a 127-encoded frame
+// and verify 65536-byte encodeFrame produces len7 == 127 with 8-byte BE length.
+law frame_decode_64bit_length_header(): {
+  var wire = Bytes()
+  wire.push(0x82u8) // FIN=1, OP_BINARY
+  wire.push(127u8)  // unmasked, 64-bit extended length
+  // 8-byte big-endian length = 5
+  wire.push(0u8); wire.push(0u8); wire.push(0u8); wire.push(0u8)
+  wire.push(0u8); wire.push(0u8); wire.push(0u8); wire.push(5u8)
+  wire.append(b"hello")
+  val dec = tryDecodeFrame(wire, 0u64, WS_DEFAULT_MAX_FRAME_LEN)
+  when (dec) {
+    is WsFrameDecodeResult.Frame ->
+      dec.nextPos == 15u64 &&
+        dec.frame.fin &&
+        dec.frame.opcode == OP_BINARY &&
+        !dec.frame.masked &&
+        dec.frame.payload == b"hello"
+    else -> false
+  }
+}
+
+law frame_roundtrip_64bit_65536b(): {
+  var p = Bytes.zeros(65536u64)
+  p[0u64] = 0xabu8
+  p[32768u64] = 0xcdu8
+  p[65535u64] = 0xefu8
+  val wire = encodeUnmaskedFrame(true, OP_BINARY, p)
+  val headerOk = wire.len == 10u64 + 65536u64 && wire[1u64] == 127u8 && wire[7u64] == 1u8 && wire[8u64] == 0u8 && wire[9u64] == 0u8
+  val dec = tryDecodeFrame(wire, 0u64, WS_DEFAULT_MAX_FRAME_LEN)
+  when (dec) {
+    is WsFrameDecodeResult.Frame ->
+      headerOk &&
+        dec.nextPos == wire.len &&
+        dec.frame.payload.len == 65536u64 &&
+        dec.frame.payload[0u64] == 0xabu8 &&
+        dec.frame.payload[32768u64] == 0xcdu8 &&
+        dec.frame.payload[65535u64] == 0xefu8
+    else -> false
+  }
+}
+
+law frame_incomplete_prefixes_safe(): {
+  val wire = encodeMaskedFrame(true, OP_TEXT, [1u8, 2u8, 3u8, 4u8], b"hello websocket")
+  var allIncomplete = true
+  for (cut in 0u64 until wire.len) {
+    val prefix = wire.sub(0u64, cut).toBuf()
+    val dec = tryDecodeFrame(prefix, 0u64, WS_DEFAULT_MAX_FRAME_LEN)
+    when (dec) {
+      is WsFrameDecodeResult.Incomplete -> {}
+      else -> { allIncomplete = false }
+    }
+  }
+  allIncomplete
+}
+
+// ---- Frame protocol violation checks (RFC 6455 §5.2 / §5.5) -------------------------------
+
+law frame_rejects_rsv_bits(): {
+  var wire = Bytes()
+  wire.push(0xc1u8) // FIN=1, RSV1=1, OP_TEXT
+  wire.push(0u8)
+  val dec = tryDecodeFrame(wire, 0u64, WS_DEFAULT_MAX_FRAME_LEN)
+  when (dec) {
+    is WsFrameDecodeResult.ProtocolError -> dec.closeCode == CLOSE_PROTOCOL_ERROR
+    else -> false
+  }
+}
+
+law frame_rejects_fragmented_control(): {
+  var wire = Bytes()
+  wire.push(OP_PING) // FIN=0 on Ping (illegal)
+  wire.push(0u8)
+  val dec = tryDecodeFrame(wire, 0u64, WS_DEFAULT_MAX_FRAME_LEN)
+  when (dec) {
+    is WsFrameDecodeResult.ProtocolError -> dec.closeCode == CLOSE_PROTOCOL_ERROR
+    else -> false
+  }
+}
+
+law frame_rejects_oversized_control(): {
+  var wire = Bytes()
+  wire.push(0x80u8 | OP_PING)
+  wire.push(126u8) // control frame > 125 bytes (illegal)
+  wire.push(0u8); wire.push(126u8)
+  val dec = tryDecodeFrame(wire, 0u64, WS_DEFAULT_MAX_FRAME_LEN)
+  when (dec) {
+    is WsFrameDecodeResult.ProtocolError -> dec.closeCode == CLOSE_PROTOCOL_ERROR
+    else -> false
+  }
+}
+
+law frame_rejects_payload_over_max(): {
+  val wire = encodeUnmaskedFrame(true, OP_BINARY, b"0123456789")
+  val dec = tryDecodeFrame(wire, 0u64, 5u64)
+  when (dec) {
+    is WsFrameDecodeResult.ProtocolError -> dec.closeCode == CLOSE_TOO_BIG
+    else -> false
+  }
+}
+
+law frame_rejects_64bit_msb_set(): {
+  var wire = Bytes()
+  wire.push(0x82u8)
+  wire.push(127u8)
+  wire.push(0x80u8); wire.push(0u8); wire.push(0u8); wire.push(0u8)
+  wire.push(0u8); wire.push(0u8); wire.push(0u8); wire.push(1u8)
+  val dec = tryDecodeFrame(wire, 0u64, 0u64)
+  when (dec) {
+    is WsFrameDecodeResult.ProtocolError -> dec.closeCode == CLOSE_PROTOCOL_ERROR
+    else -> false
+  }
+}
+
+// ---- Close payload codec laws -------------------------------------------------------------
+
+law close_payload_roundtrip(): {
+  val enc = encodeClosePayload(CLOSE_NORMAL, "bye now")
+  val dec = decodeClosePayload(enc)
+  val ok1 = when (dec) {
+    is Ok -> dec.value.code == CLOSE_NORMAL && dec.value.reason == "bye now"
+    is Err -> false
+  }
+  val decEmpty = decodeClosePayload(Bytes())
+  val ok2 = when (decEmpty) {
+    is Ok -> decEmpty.value.code == CLOSE_NO_STATUS && decEmpty.value.reason == ""
+    is Err -> false
+  }
+  val decBadLen = decodeClosePayload(b"\x03")
+  val ok3 = when (decBadLen) { is Err -> true; is Ok -> false }
+  val decBadCode = decodeClosePayload(encodeClosePayload(CLOSE_NO_STATUS, ""))
+  val ok4 = when (decBadCode) { is Err -> true; is Ok -> false }
+  ok1 && ok2 && ok3 && ok4
+}
+
+// ---- Fragmented message reassembly (RFC 6455 §5.4) ----------------------------------------
+
+law assembler_fragmented_text_with_interleaved_ping(): {
+  var asm = newFragmentAssembler(1024u64)
+  val f1 = WsFrame(false, OP_TEXT, false, [0u8; 4], b"Hello, ")
+  val fPing = WsFrame(true, OP_PING, false, [0u8; 4], b"hb")
+  val f2 = WsFrame(false, OP_CONT, false, [0u8; 4], b"Clever")
+  val f3 = WsFrame(true, OP_CONT, false, [0u8; 4], b"Lang!")
+
+  val r1 = asm.feed(f1)
+  val rPing = asm.feed(fPing)
+  val r2 = asm.feed(f2)
+  val r3 = asm.feed(f3)
+
+  val ok1 = when (r1) { is Ok -> { val v = r1.value.share(); v == null }; is Err -> false }
+  val okPing = when (rPing) {
+    is Ok -> {
+      val v = rPing.value.share()
+      if (v != null) {
+        val m: WsMessage = v
+        m == WsMessage.Ping(b"hb")
+      } else { false }
+    }
+    is Err -> false
+  }
+  val ok2 = when (r2) { is Ok -> { val v = r2.value.share(); v == null }; is Err -> false }
+  val ok3 = when (r3) {
+    is Ok -> {
+      val v = r3.value.share()
+      if (v != null) {
+        val m: WsMessage = v
+        m == WsMessage.Text("Hello, CleverLang!")
+      } else { false }
+    }
+    is Err -> false
+  }
+  ok1 && okPing && ok2 && ok3 && !asm.active
+}
+
+law assembler_rejects_orphan_continuation(): {
+  var asm = newFragmentAssembler(1024u64)
+  val r = asm.feed(WsFrame(true, OP_CONT, false, [0u8; 4], b"bad"))
+  when (r) { is Err -> true; is Ok -> false }
+}
+
+law assembler_rejects_new_data_during_fragment(): {
+  var asm = newFragmentAssembler(1024u64)
+  val r1 = asm.feed(WsFrame(false, OP_BINARY, false, [0u8; 4], b"part1"))
+  val r2 = asm.feed(WsFrame(true, OP_TEXT, false, [0u8; 4], b"illegal"))
+  val ok1 = when (r1) { is Ok -> true; is Err -> false }
+  val ok2 = when (r2) { is Err -> true; is Ok -> false }
+  ok1 && ok2
+}
+
+law assembler_rejects_invalid_utf8_text(): {
+  var asm = newFragmentAssembler(1024u64)
+  val r = asm.feed(WsFrame(true, OP_TEXT, false, [0u8; 4], b"\xff\xfe"))
+  when (r) { is Err -> true; is Ok -> false }
+}
+
+// ---- URL parser laws (ws://, wss://, IPv6, query) -----------------------------------------
+
+law url_parse_ws_default_port(): {
+  val r = parseWsUrl("ws://example.com")
+  when (r) {
+    is Ok ->
+      !r.value.secure &&
+        r.value.host == "example.com" &&
+        r.value.port == 80u64 &&
+        r.value.path == "/" &&
+        formatHostHeader(r.value) == "example.com"
+    is Err -> false
+  }
+}
+
+law url_parse_wss_path_and_query(): {
+  val r = parseWsUrl("wss://ws.example.org/v1/stream?token=abc&room=7")
+  when (r) {
+    is Ok ->
+      r.value.secure &&
+        r.value.host == "ws.example.org" &&
+        r.value.port == 443u64 &&
+        r.value.path == "/v1/stream?token=abc&room=7" &&
+        formatHostHeader(r.value) == "ws.example.org"
+    is Err -> false
+  }
+}
+
+law url_parse_ipv6_explicit_port(): {
+  val r = parseWsUrl("wss://[::1]:8443/chat?a=1")
+  when (r) {
+    is Ok ->
+      r.value.secure &&
+        r.value.host == "::1" &&
+        r.value.port == 8443u64 &&
+        r.value.path == "/chat?a=1" &&
+        formatHostHeader(r.value) == "[::1]:8443"
+    is Err -> false
+  }
+}
+
+law url_parse_rejects_invalid(): {
+  val r1 = parseWsUrl("http://example.com")
+  val r2 = parseWsUrl("ws:///nohost")
+  val r3 = parseWsUrl("ws://[::1/missing")
+  val r4 = parseWsUrl("ws://localhost:99999/badport")
+  val b1 = when (r1) { is Err -> true; is Ok -> false }
+  val b2 = when (r2) { is Err -> true; is Ok -> false }
+  val b3 = when (r3) { is Err -> true; is Ok -> false }
+  val b4 = when (r4) { is Err -> true; is Ok -> false }
+  b1 && b2 && b3 && b4
+}
+
+// ---- HTTP/1.1 Upgrade client <-> server handshake roundtrip laws --------------------------
+
+private fun handshakeRoundtripOk(): Bool {
+  val uRes = parseWsUrl("ws://127.0.0.1:8080/echo?room=1")
+  val url = when (uRes) {
+    is Ok -> uRes.value.share()
+    is Err -> return false
+  }
+  val key = "dGhlIHNhbXBsZSBub25jZQ=="
+  var protos = Buf<String>()
+  protos.push("chat")
+  protos.push("superchat")
+  var extra = Buf<WsHeader>()
+  extra.push(WsHeader("X-Client", "clever-ws"))
+
+  // Client encodes Upgrade request (+ simulate pipelined trailing bytes after request)
+  val reqOnly = encodeClientHandshake(url, key, protos, extra)
+  val reqOnlyLen = reqOnly.len
+  var reqWire = Bytes.withCapacity(reqOnlyLen + 4u64)
+  reqWire.append(reqOnly)
+  reqWire.append(b"TAIL")
+
+  // Server parses & validates Upgrade request
+  val sRes = parseClientUpgradeRequest(reqWire)
+  val req = when (sRes) {
+    is Ok -> {
+      val v = sRes.value.share()
+      if (v == null) { return false }
+      v
+    }
+    is Err -> return false
+  }
+  val reqOk = req.path == "/echo?room=1" &&
+    req.host == "127.0.0.1:8080" &&
+    req.key == key &&
+    req.protocols.len == 2u64 &&
+    req.protocols[0u64] == "chat" &&
+    req.protocols[1u64] == "superchat" &&
+    req.consumedLen == reqOnlyLen
+
+  // Server encodes 101 Switching Protocols response (+ trailing frame byte)
+  val respOnly = encodeServerHandshakeResponse(req.key, "chat", Buf<WsHeader>())
+  val respOnlyLen = respOnly.len
+  var respWire = Bytes.withCapacity(respOnlyLen + 1u64)
+  respWire.append(respOnly)
+  respWire.append(b"X")
+
+  // Client parses & validates 101 response + Sec-WebSocket-Accept
+  val cRes = parseAndValidateServerResponse(respWire, key)
+  val resp = when (cRes) {
+    is Ok -> {
+      val v = cRes.value.share()
+      if (v == null) { return false }
+      v
+    }
+    is Err -> return false
+  }
+  val respOk = resp.statusCode == 101u64 &&
+    resp.protocol == "chat" &&
+    resp.consumedLen == respOnlyLen
+
+  reqOk && respOk
+}
+
+law handshake_client_server_roundtrip():
+  handshakeRoundtripOk()
+
+law handshake_server_rejects_invalid_requests(): {
+  val badVer = b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+  val badKey = b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: c2hvcnQ=\r\n\r\n"
+  val badMethod = b"POST /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+  val r1 = parseClientUpgradeRequest(badVer)
+  val r2 = parseClientUpgradeRequest(badKey)
+  val r3 = parseClientUpgradeRequest(badMethod)
+  val b1 = when (r1) { is Err -> true; is Ok -> false }
+  val b2 = when (r2) { is Err -> true; is Ok -> false }
+  val b3 = when (r3) { is Err -> true; is Ok -> false }
+  b1 && b2 && b3
+}
+
+law handshake_server_case_insensitive_headers(): {
+  val raw = b"GET /ws HTTP/1.1\r\nhost: example.com\r\nupgrade: WebSocket\r\nconnection: keep-alive, Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+  val r = parseClientUpgradeRequest(raw)
+  when (r) {
+    is Ok -> {
+      val v = r.value.share()
+      v != null && v.path == "/ws" && v.key == "dGhlIHNhbXBsZSBub25jZQ=="
+    }
+    is Err -> false
+  }
+}
+
+law handshake_client_rejects_bad_accept(): {
+  val raw = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n"
+  val r = parseAndValidateServerResponse(raw, "dGhlIHNhbXBsZSBub25jZQ==")
+  when (r) { is Err -> true; is Ok -> false }
+}

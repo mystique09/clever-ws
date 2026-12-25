@@ -1,0 +1,381 @@
+package clever_ws
+
+// Pure CleverLang RFC 6455 binary framing, XOR masking, streaming decoder,
+// close payload codecs, and fragmented message reassembly.
+
+// ---- Opcodes (RFC 6455 §5.2) --------------------------------------------------------------
+
+const OP_CONT: U8 = 0u8
+const OP_TEXT: U8 = 1u8
+const OP_BINARY: U8 = 2u8
+const OP_CLOSE: U8 = 8u8
+const OP_PING: U8 = 9u8
+const OP_PONG: U8 = 10u8
+
+// ---- Close Status Codes (RFC 6455 §7.4.1) -------------------------------------------------
+
+const CLOSE_NORMAL: U16 = 1000u16
+const CLOSE_GOING_AWAY: U16 = 1001u16
+const CLOSE_PROTOCOL_ERROR: U16 = 1002u16
+const CLOSE_UNSUPPORTED: U16 = 1003u16
+const CLOSE_NO_STATUS: U16 = 1005u16
+const CLOSE_ABNORMAL: U16 = 1006u16
+const CLOSE_INVALID_UTF8: U16 = 1007u16
+const CLOSE_POLICY: U16 = 1008u16
+const CLOSE_TOO_BIG: U16 = 1009u16
+const CLOSE_EXTENSION: U16 = 1010u16
+const CLOSE_INTERNAL: U16 = 1011u16
+
+// Default safety limits: 16 MiB per frame / 64 MiB per assembled message.
+const WS_DEFAULT_MAX_FRAME_LEN: U64 = 16777216u64
+const WS_DEFAULT_MAX_MESSAGE_LEN: U64 = 67108864u64
+
+fun isControlOpcode(op: U8): Bool = (op & 0x08u8) != 0u8
+
+fun isValidOpcode(op: U8): Bool =
+  op == OP_CONT ||
+    op == OP_TEXT ||
+    op == OP_BINARY ||
+    op == OP_CLOSE ||
+    op == OP_PING ||
+    op == OP_PONG
+
+// Valid status codes that may appear on the wire in a Close frame (RFC 6455 §7.4.1 / §7.4.2).
+fun isValidWireCloseCode(code: U16): Bool {
+  if (code >= 1000u16 && code <= 1003u16) { return true }
+  if (code >= 1007u16 && code <= 1011u16) { return true }
+  if (code >= 3000u16 && code <= 4999u16) { return true }
+  false
+}
+
+// ---- Big-endian helpers -------------------------------------------------------------------
+
+private fun wsPushBe16(out: &mut Buf<U8>, v: U16) {
+  out.push((v >> 8).truncU8())
+  out.push((v & 0xffu16).truncU8())
+}
+
+private fun wsPushBe64(out: &mut Buf<U8>, v: U64) {
+  for (i in 0u64 until 8u64) {
+    val shift = (7u64 - i) * 8u64
+    out.push(((v >> shift) & 0xffu64).truncU8())
+  }
+}
+
+private fun wsReadBe16(b: &Bytes, pos: U64): U16
+  requires pos + 2u64 <= b.len
+{
+  (b[pos].toU16() << 8) | b[pos + 1u64].toU16()
+}
+
+private fun wsReadBe64(b: &Bytes, pos: U64): U64
+  requires pos + 8u64 <= b.len
+{
+  var acc = 0u64
+  for (i in 0u64 until 8u64) {
+    acc = (acc << 8) | b[pos + i].toU64()
+  }
+  acc
+}
+
+private fun wsCopySlice(b: &Bytes, from: U64, len: U64): Bytes {
+  var out = Bytes.withCapacity(len)
+  var i = 0u64
+  while (i < len && from + i < b.len) decreases (len - i) {
+    out.push(b[from + i])
+    i = i + 1u64
+  }
+  out
+}
+
+// ---- Frame & Message types ----------------------------------------------------------------
+
+@derive(Eq)
+data WsFrame(
+  val fin: Bool,
+  val opcode: U8,
+  val masked: Bool,
+  val maskKey: Array<U8, 4>,
+  val payload: Bytes
+)
+
+@derive(Eq)
+data WsCloseBody(
+  val code: U16,
+  val reason: String
+)
+
+@derive(Eq)
+enum WsFrameDecodeResult {
+  Incomplete,
+  Frame(val frame: WsFrame, val nextPos: U64),
+  ProtocolError(val reason: String, val closeCode: U16)
+}
+
+@derive(Eq)
+enum WsMessage {
+  Text(val text: String),
+  Binary(val bytes: Bytes),
+  Ping(val bytes: Bytes),
+  Pong(val bytes: Bytes),
+  Close(val code: U16, val reason: String)
+}
+
+// ---- Masking (RFC 6455 §5.3) --------------------------------------------------------------
+
+// XOR-mask (or unmask) `payload` with the 4-byte `maskKey`.
+// Involution: applyMask(applyMask(p, k), k) == p.
+fun applyMask(payload: &Bytes, maskKey: Array<U8, 4>): Bytes {
+  var out = Bytes.withCapacity(payload.len)
+  for (i in 0u64 until payload.len) {
+    out.push(payload[i] ^ maskKey[i & 3u64])
+  }
+  out
+}
+
+// ---- Frame encoding (RFC 6455 §5.2) -------------------------------------------------------
+
+// Encode a single WebSocket frame with 7-bit, 16-bit (126), or 64-bit (127) payload length.
+fun encodeFrame(frame: &WsFrame): Bytes {
+  val n = frame.payload.len
+  val headerExtra = if (n <= 125u64) {
+    0u64
+  } else if (n <= 65535u64) {
+    2u64
+  } else {
+    8u64
+  }
+  val maskExtra = if (frame.masked) { 4u64 } else { 0u64 }
+  var out = Bytes.withCapacity(2u64 + headerExtra + maskExtra + n)
+
+  val b0 = (if (frame.fin) { 0x80u8 } else { 0u8 }) | (frame.opcode & 0x0fu8)
+  out.push(b0)
+
+  val maskBit = if (frame.masked) { 0x80u8 } else { 0u8 }
+  if (n <= 125u64) {
+    out.push(maskBit | n.truncU8())
+  } else if (n <= 65535u64) {
+    out.push(maskBit | 126u8)
+    wsPushBe16(out, n.truncU16())
+  } else {
+    out.push(maskBit | 127u8)
+    wsPushBe64(out, n)
+  }
+
+  if (frame.masked) {
+    out.push(frame.maskKey[0u64])
+    out.push(frame.maskKey[1u64])
+    out.push(frame.maskKey[2u64])
+    out.push(frame.maskKey[3u64])
+    val maskedPayload = applyMask(frame.payload, frame.maskKey)
+    out.append(maskedPayload)
+  } else {
+    out.append(frame.payload)
+  }
+  out
+}
+
+// Encode a client->server masked frame.
+fun encodeMaskedFrame(
+  fin: Bool,
+  opcode: U8,
+  maskKey: Array<U8, 4>,
+  payload: &Bytes
+): Bytes {
+  val frame = WsFrame(fin, opcode, true, maskKey, payload.toBuf())
+  encodeFrame(frame)
+}
+
+// Encode a server->client unmasked frame.
+fun encodeUnmaskedFrame(fin: Bool, opcode: U8, payload: &Bytes): Bytes {
+  val frame = WsFrame(fin, opcode, false, [0u8; 4], payload.toBuf())
+  encodeFrame(frame)
+}
+
+// Encode a Close frame payload: 2-byte big-endian close code + UTF-8 reason (max 123 bytes).
+fun encodeClosePayload(code: U16, reason: &String): Bytes {
+  val rb = reason.utf8
+  val copyLen = if (rb.len > 123u64) { 123u64 } else { rb.len }
+  var out = Bytes.withCapacity(2u64 + copyLen)
+  wsPushBe16(out, code)
+  for (i in 0u64 until copyLen) {
+    out.push(rb[i])
+  }
+  out
+}
+
+// Decode a Close frame payload per RFC 6455 §5.5.1.
+fun decodeClosePayload(payload: &Bytes): Result<WsCloseBody, String> {
+  if (payload.len == 0u64) {
+    return Ok(WsCloseBody(CLOSE_NO_STATUS, ""))
+  }
+  if (payload.len == 1u64) {
+    return Err("invalid close frame payload length of 1 byte")
+  }
+  val code = wsReadBe16(payload, 0u64)
+  if (!isValidWireCloseCode(code)) {
+    return Err("invalid close status code: $code")
+  }
+  if (payload.len == 2u64) {
+    return Ok(WsCloseBody(code, ""))
+  }
+  val reasonBytes = wsCopySlice(payload, 2u64, payload.len - 2u64)
+  val reason = String.fromUtf8(reasonBytes) ?: return Err("invalid UTF-8 in close reason")
+  Ok(WsCloseBody(code, reason))
+}
+
+// ---- Streaming frame decoder (RFC 6455 §5.2) ----------------------------------------------
+
+// Attempt to decode one complete WebSocket frame from `buf` starting at `pos`.
+// Validates RSV bits, opcode, control-frame rules (FIN=1, len <= 125), 64-bit MSB=0,
+// and `maxPayloadLen` (0 = unlimited). Automatically unmasks masked payloads.
+fun tryDecodeFrame(buf: &Bytes, pos: U64, maxPayloadLen: U64): WsFrameDecodeResult {
+  if (pos >= buf.len || buf.len - pos < 2u64) {
+    return WsFrameDecodeResult.Incomplete
+  }
+  val b0 = buf[pos]
+  val b1 = buf[pos + 1u64]
+
+  // RSV1..RSV3 must be 0 when no extension is negotiated (RFC 6455 §5.2).
+  if ((b0 & 0x70u8) != 0u8) {
+    return WsFrameDecodeResult.ProtocolError("non-zero reserved bits in frame header", CLOSE_PROTOCOL_ERROR)
+  }
+
+  val fin = (b0 & 0x80u8) != 0u8
+  val opcode = b0 & 0x0fu8
+  if (!isValidOpcode(opcode)) {
+    return WsFrameDecodeResult.ProtocolError("unsupported opcode $opcode", CLOSE_PROTOCOL_ERROR)
+  }
+
+  val masked = (b1 & 0x80u8) != 0u8
+  val len7 = b1 & 0x7fu8
+
+  if (isControlOpcode(opcode)) {
+    if (!fin) {
+      return WsFrameDecodeResult.ProtocolError("control frame must not be fragmented", CLOSE_PROTOCOL_ERROR)
+    }
+    if (len7 > 125u8) {
+      return WsFrameDecodeResult.ProtocolError("control frame payload exceeds 125 bytes", CLOSE_PROTOCOL_ERROR)
+    }
+  }
+
+  var p = pos + 2u64
+  var payloadLen = 0u64
+  if (len7 < 126u8) {
+    payloadLen = len7.toU64()
+  } else if (len7 == 126u8) {
+    if (buf.len - p < 2u64) { return WsFrameDecodeResult.Incomplete }
+    payloadLen = wsReadBe16(buf, p).toU64()
+    p = p + 2u64
+  } else {
+    if (buf.len - p < 8u64) { return WsFrameDecodeResult.Incomplete }
+    payloadLen = wsReadBe64(buf, p)
+    // RFC 6455 §5.2: the most significant bit of 64-bit length MUST be 0.
+    if ((payloadLen >> 63) != 0u64) {
+      return WsFrameDecodeResult.ProtocolError("64-bit frame payload length has MSB set", CLOSE_PROTOCOL_ERROR)
+    }
+    p = p + 8u64
+  }
+
+  if (maxPayloadLen > 0u64 && payloadLen > maxPayloadLen) {
+    return WsFrameDecodeResult.ProtocolError("frame payload length $payloadLen exceeds limit $maxPayloadLen", CLOSE_TOO_BIG)
+  }
+
+  var maskKey: Array<U8, 4> = [0u8; 4]
+  if (masked) {
+    if (buf.len - p < 4u64) { return WsFrameDecodeResult.Incomplete }
+    maskKey[0u64] = buf[p]
+    maskKey[1u64] = buf[p + 1u64]
+    maskKey[2u64] = buf[p + 2u64]
+    maskKey[3u64] = buf[p + 3u64]
+    p = p + 4u64
+  }
+
+  if (buf.len - p < payloadLen) {
+    return WsFrameDecodeResult.Incomplete
+  }
+
+  val rawPayload = wsCopySlice(buf, p, payloadLen)
+  val payload = if (masked) { applyMask(rawPayload, maskKey) } else { rawPayload }
+  WsFrameDecodeResult.Frame(WsFrame(fin, opcode, masked, maskKey, payload), p + payloadLen)
+}
+
+// ---- Fragmented message reassembly (RFC 6455 §5.4) ----------------------------------------
+
+data WsFragmentAssembler(
+  val active: Bool,
+  val initialOpcode: U8,
+  val acc: Bytes,
+  val maxMessageLen: U64
+)
+
+fun newFragmentAssembler(maxMessageLen: U64): WsFragmentAssembler =
+  WsFragmentAssembler(false, 0u8, Bytes(), maxMessageLen)
+
+// Feed a decoded frame into the assembler.
+// - Control frames (Ping, Pong, Close) are returned immediately even mid-fragmentation.
+// - Complete single-frame or final continuation messages are returned as Some(WsMessage).
+// - Intermediate data fragments return Ok(null).
+fun WsFragmentAssembler.feed(&mut this, frame: &WsFrame): Result<WsMessage?, String> {
+  val op = frame.opcode
+  if (op == OP_PING) {
+    return Ok(WsMessage.Ping(frame.payload.share()))
+  }
+  if (op == OP_PONG) {
+    return Ok(WsMessage.Pong(frame.payload.share()))
+  }
+  if (op == OP_CLOSE) {
+    val dec = decodeClosePayload(frame.payload)
+    return when (dec) {
+      is Ok -> Ok(WsMessage.Close(dec.value.code, dec.value.reason.share()))
+      is Err -> Err(dec.error.share())
+    }
+  }
+
+  if (op == OP_TEXT || op == OP_BINARY) {
+    if (this.active) {
+      return Err("received new data frame (opcode $op) while fragmented message is in progress")
+    }
+    if (this.maxMessageLen > 0u64 && frame.payload.len > this.maxMessageLen) {
+      return Err("message length exceeds maximum allowed (${this.maxMessageLen})")
+    }
+    if (frame.fin) {
+      if (op == OP_TEXT) {
+        val text = String.fromUtf8(frame.payload.toBuf())
+          ?: return Err("invalid UTF-8 in text message")
+        return Ok(WsMessage.Text(text))
+      }
+      return Ok(WsMessage.Binary(frame.payload.share()))
+    }
+    this = WsFragmentAssembler(true, op, frame.payload.toBuf(), this.maxMessageLen)
+    return Ok(null)
+  }
+
+  if (op == OP_CONT) {
+    if (!this.active) {
+      return Err("received continuation frame without an active fragmented message")
+    }
+    if (this.maxMessageLen > 0u64 && this.acc.len + frame.payload.len > this.maxMessageLen) {
+      this = WsFragmentAssembler(false, 0u8, Bytes(), this.maxMessageLen)
+      return Err("fragmented message length exceeds maximum allowed (${this.maxMessageLen})")
+    }
+    var buf = this.acc.share()
+    val initOp = this.initialOpcode
+    val maxLen = this.maxMessageLen
+    this = WsFragmentAssembler(true, initOp, Bytes(), maxLen)
+    buf.append(frame.payload)
+    if (frame.fin) {
+      this = WsFragmentAssembler(false, 0u8, Bytes(), maxLen)
+      if (initOp == OP_TEXT) {
+        val text = String.fromUtf8(buf)
+          ?: return Err("invalid UTF-8 in fragmented text message")
+        return Ok(WsMessage.Text(text))
+      }
+      return Ok(WsMessage.Binary(buf))
+    }
+    this = WsFragmentAssembler(true, initOp, buf, maxLen)
+    return Ok(null)
+  }
+
+  Err("unexpected opcode $op in fragment assembler")
+}
