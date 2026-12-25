@@ -1,0 +1,824 @@
+package clever_ws
+
+import std.async.sendAllAsync
+import std.base64.base64Encode
+import tls13.{tls13_client_new, tls13_close, tls13_entropy_size, tls13_feed, tls13_output,
+  tls13_read, tls13_state_size, tls13_status, tls13_work_size, tls13_write}
+
+// M:N `suspend` async WebSocket client and server API built on CleverLang's native
+// `std.async` (`sendAllAsync`) and `Net` async primitives (`connectAsync`, `acceptAsync`,
+// `recvAsync`, `sendAsync`). Zero `unsafe`, zero `extern`.
+
+private const WS_ASYNC_TLS_ERR: U64 = 18446744073709551360u64
+private const WS_ASYNC_TLS_IN_BUF: U64 = 65536u64
+private const WS_ASYNC_TLS_OUT_BUF: U64 = 20480u64
+private const WS_ASYNC_RX_CHUNK: U64 = 16384u64
+private const WS_ASYNC_RX_COMPACT_THRESHOLD: U64 = 32768u64
+
+// ---- Async transport helpers (plain TCP + TLS 1.3) ----------------------------------------
+
+private suspend fun wsTlsDrainAsync(
+  net: &mut Net,
+  c: U64,
+  st: &mut Bytes,
+  wk: &Bytes,
+  out: &mut Bytes
+): Bool {
+  for (k in 0u64 until 1048576u64) {
+    val n = tls13_output(st, wk, out)
+    if (n >= WS_ASYNC_TLS_ERR) { return false }
+    if (n == 0u64) { return true }
+    val sent = sendAllAsync(net, c, out.sub(0u64, n))
+    if (sent < n) { return false }
+  }
+  true
+}
+
+private suspend fun wsTlsHandshakeOnSocketAsync(
+  net: &mut Net,
+  rng: &mut Rng,
+  c: U64,
+  host: &Bytes,
+  anchor: &Bytes,
+  nowSecs: U64
+): Result<WsStream, String> {
+  var st = Bytes.zeros(tls13_state_size())
+  var wk = Bytes.zeros(tls13_work_size())
+  var ks: Array<Secret<U8>, 3072> = [0u8; 3072]
+  var ent = Bytes.zeros(tls13_entropy_size())
+  rng.fill(ent)
+  if (tls13_client_new(st, wk, ks, ent, host, anchor, 3u64, 3u64, nowSecs) != 0u64) {
+    return Err("TLS 1.3 client rejected configuration (invalid anchor or host > 255 bytes)")
+  }
+  var out = Bytes.zeros(WS_ASYNC_TLS_OUT_BUF)
+  var inb = Bytes.zeros(WS_ASYNC_TLS_IN_BUF)
+  var pos = 0u64
+  var len = 0u64
+  if (!wsTlsDrainAsync(net, c, st, wk, out)) {
+    return Err("TLS 1.3 connection failed while sending ClientHello")
+  }
+  for (k in 0u64 until 100000u64) {
+    val s = tls13_status(st, wk)
+    if (s >= WS_ASYNC_TLS_ERR) { return Err("TLS 1.3 engine error during handshake") }
+    if ((s & 8u64) != 0u64) {
+      wsTlsDrainAsync(net, c, st, wk, out)
+      val alert = (s >> 8) & 0x1ffu64
+      val code = if (alert >= 256u64) { alert - 256u64 } else { alert }
+      return Err("TLS 1.3 handshake failed with alert $code")
+    }
+    if ((s & 1u64) != 0u64) {
+      return Ok(WsStream(c, true, st, wk, ks, inb, pos, len, out, Bytes(), 0u64, ""))
+    }
+    if (pos >= len) {
+      val n = net.recvAsync(c, inb)
+      if (n == 0u64 || n == fsFail) {
+        return Err("TLS 1.3 handshake closed")
+      }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= WS_ASYNC_TLS_ERR || used > len - pos) {
+      return Err("TLS 1.3 feed error during handshake")
+    }
+    pos = pos + used
+    if (!wsTlsDrainAsync(net, c, st, wk, out)) {
+      return Err("TLS 1.3 send failed during handshake")
+    }
+    if (used == 0u64 && (tls13_status(st, wk) & 9u64) == 0u64) {
+      return Err("TLS 1.3 handshake stalled")
+    }
+  }
+  Err("TLS 1.3 handshake did not complete")
+}
+
+// Open a plain TCP (`secure = false`) or TLS 1.3 (`secure = true`) stream asynchronously.
+suspend fun wsStreamConnectAsync(
+  net: &mut Net,
+  rng: &mut Rng,
+  host: &String,
+  port: U64,
+  secure: Bool,
+  caAnchors: &Buf<Bytes>,
+  nowSecs: U64
+): Result<WsStream, String> {
+  if (!secure) {
+    val c = net.connectAsync(host.utf8, port)
+    if (c == 0u64) {
+      return Err("cannot connect to ${host}:${port}")
+    }
+    net.setNoDelay(c, 1u64)
+    return Ok(wsStreamFromAccepted(c))
+  }
+
+  if (caAnchors.len == 0u64) {
+    return Err("wss:// requires TLS 1.3 CA trust anchors (caAnchors) to be configured")
+  }
+
+  var lastErr = "TLS 1.3 handshake failed"
+  for (i in 0u64 until caAnchors.len) {
+    val c = net.connectAsync(host.utf8, port)
+    if (c == 0u64) {
+      return Err("cannot connect to ${host}:${port}")
+    }
+    net.setNoDelay(c, 1u64)
+    val anchor = caAnchors[i].share()
+    val hs = wsTlsHandshakeOnSocketAsync(net, rng, c, host.utf8, anchor, nowSecs)
+    when (hs) {
+      is Ok -> return hs
+      is Err -> {
+        net.close(c)
+        lastErr = hs.error.share()
+      }
+    }
+  }
+  Err(lastErr)
+}
+
+// Write all bytes asynchronously over plain TCP or TLS 1.3.
+suspend fun WsStream.writeAllAsync(&mut this, net: &mut Net, payload: &Bytes): Result<Bool, String> {
+  if (!this.isOpen()) { return Err("stream is closed: ${this.err}") }
+  if (!this.isTls) {
+    val sent = sendAllAsync(net, this.h, payload)
+    if (sent < payload.len) {
+      this = this.copy(err = "async write failed on TCP socket")
+      return Err("async write failed on TCP socket")
+    }
+    return Ok(true)
+  }
+
+  var st = this.st.share()
+  var wk = this.wk.share()
+  var out = this.tlsOut.share()
+  var inb = this.tlsIn.share()
+  var rx = this.rxBuf.share()
+  val h = this.h
+  val tlsInPos = this.tlsInPos
+  val tlsInLen = this.tlsInLen
+  val rxPos = this.rxPos
+  var ks = this.ks
+  this = this.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var put = 0u64
+  var why = ""
+  for (k in 0u64 until payload.len + 1u64) {
+    if (put >= payload.len) { break }
+    val w = tls13_write(st, wk, ks, payload.sub(put, payload.len - put))
+    if (w >= WS_ASYNC_TLS_ERR || w > payload.len - put) { why = "TLS 1.3 write error"; break }
+    put = put + w
+    if (!wsTlsDrainAsync(net, h, st, wk, out)) { why = "TLS 1.3 async socket send failed"; break }
+  }
+  this = WsStream(h, true, st, wk, ks, inb, tlsInPos, tlsInLen, out, rx, rxPos, why.share())
+  if (why.utf8.len > 0u64) { return Err(why) }
+  Ok(true)
+}
+
+private suspend fun wsStreamRecvChunkAsync(
+  s0: &mut WsStream,
+  net: &mut Net,
+  buf: &mut Bytes
+): Result<U64, String> {
+  if (!s0.isOpen()) { return Err("stream is closed: ${s0.err}") }
+  if (!s0.isTls) {
+    val n = net.recvAsync(s0.h, buf)
+    if (n == fsFail || n > buf.len) {
+      s0 = s0.copy(err = "async socket recv failed")
+      return Err("async socket recv failed")
+    }
+    if (n == 0u64) {
+      s0 = s0.copy(err = "connection closed by peer")
+      return Err("connection closed by peer")
+    }
+    return Ok(n)
+  }
+
+  var st = s0.st.share()
+  var wk = s0.wk.share()
+  var out = s0.tlsOut.share()
+  var inb = s0.tlsIn.share()
+  var rx = s0.rxBuf.share()
+  val h = s0.h
+  val rxPos = s0.rxPos
+  var pos = s0.tlsInPos
+  var len = s0.tlsInLen
+  var ks = s0.ks
+  s0 = s0.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var res = 0u64
+  var why = ""
+
+  for (k in 0u64 until 1000000u64) {
+    val a = tls13_read(st, wk, buf)
+    if (a >= WS_ASYNC_TLS_ERR) { why = "TLS 1.3 read error"; break }
+    if (a > 0u64) { res = a; break }
+    val s = tls13_status(st, wk)
+    if (s >= WS_ASYNC_TLS_ERR) { why = "TLS 1.3 status error"; break }
+    if ((s & 8u64) != 0u64) { why = "TLS 1.3 peer sent fatal alert"; break }
+    if ((s & 2u64) != 0u64) { why = "TLS 1.3 connection closed by peer"; break }
+    if (pos >= len) {
+      val n = net.recvAsync(h, inb)
+      if (n == 0u64) { why = "TLS 1.3 connection closed unexpectedly"; break }
+      if (n == fsFail) { why = "TLS 1.3 async socket read failed"; break }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= WS_ASYNC_TLS_ERR || used > len - pos) { why = "TLS 1.3 feed error"; break }
+    pos = pos + used
+    if (!wsTlsDrainAsync(net, h, st, wk, out)) { why = "TLS 1.3 send failed"; break }
+    if (used == 0u64 && (tls13_status(st, wk) & 42u64) == 0u64) {
+      why = "TLS 1.3 read stalled"
+      break
+    }
+  }
+
+  val errStr = if (why.utf8.len > 0u64) { why } else { "" }
+  s0 = WsStream(h, true, st, wk, ks, inb, pos, len, out, rx, rxPos, errStr.share())
+  if (errStr.utf8.len > 0u64) { return Err(errStr) }
+  Ok(res)
+}
+
+// Read more plaintext bytes asynchronously into `rxBuf`.
+suspend fun WsStream.readMoreAsync(&mut this, net: &mut Net): Result<U64, String> {
+  var tmp = Bytes.zeros(WS_ASYNC_RX_CHUNK)
+  val r = wsStreamRecvChunkAsync(this, net, tmp)
+  val n = when (r) {
+    is Ok -> r.value
+    is Err -> return Err(r.error.share())
+  }
+  var rx = this.rxBuf.share()
+  var pos = this.rxPos
+  this = this.copy(rxBuf = Bytes())
+  if (pos > 0u64 && pos >= rx.len) {
+    rx = Bytes()
+    pos = 0u64
+  } else if (pos >= WS_ASYNC_RX_COMPACT_THRESHOLD) {
+    rx = rx.sub(pos, rx.len - pos).toBuf()
+    pos = 0u64
+  }
+  rx.append(tmp.sub(0u64, n))
+  this = this.copy(rxBuf = rx, rxPos = pos)
+  Ok(n)
+}
+
+// Gracefully close the transport asynchronously (TLS close_notify + TCP close).
+suspend fun WsStream.closeAsync(&mut this, net: &mut Net) {
+  if (this.h == 0u64) { return }
+  val h = this.h
+  if (this.isTls && this.err.utf8.len == 0u64) {
+    var st = this.st.share()
+    var wk = this.wk.share()
+    var out = this.tlsOut.share()
+    var ks = this.ks
+    this = this.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes())
+    if (tls13_close(st, wk, ks) == 0u64) {
+      wsTlsDrainAsync(net, h, st, wk, out)
+    }
+  }
+  net.close(h)
+  this = wsStreamClosed()
+}
+
+// ---- Async client handshake ---------------------------------------------------------------
+
+suspend fun wsConnectStartAsync(
+  net: &mut Net,
+  rng: &mut Rng,
+  url: &WsUrl,
+  cfg: &WsConfig
+): Result<WsPendingClient, String> {
+  val stRes = wsStreamConnectAsync(
+    net,
+    rng,
+    url.host,
+    url.port,
+    url.secure,
+    cfg.caAnchors,
+    cfg.nowSecs
+  )
+  var stream = when (stRes) {
+    is Ok -> stRes.value.share()
+    is Err -> return Err(stRes.error.share())
+  }
+
+  var keyBytes = Bytes.zeros(16u64)
+  rng.fill(keyBytes)
+  val secWsKey = base64Encode(keyBytes)
+  val req = encodeClientHandshake(url, secWsKey, cfg.protocols, cfg.extraHeaders)
+
+  val wr = stream.writeAllAsync(net, req)
+  when (wr) {
+    is Ok -> {}
+    is Err -> {
+      stream.close(net)
+      return Err("failed to send WebSocket handshake request: ${wr.error}")
+    }
+  }
+
+  Ok(WsPendingClient(
+    stream,
+    secWsKey,
+    url.path.share(),
+    cfg.maxFrameLen,
+    cfg.maxMessageLen,
+    cfg.ioTimeoutMs,
+    cfg.autoPong
+  ))
+}
+
+suspend fun wsConnectFinishAsync(pending: WsPendingClient, net: &mut Net): Result<WsConn, String> {
+  var stream = pending.stream.share()
+  val expectedKey = pending.expectedKey.share()
+  val requestPath = pending.requestPath.share()
+  val maxFrameLen = pending.maxFrameLen
+  val maxMessageLen = pending.maxMessageLen
+  val ioTimeoutMs = pending.ioTimeoutMs
+  val autoPong = pending.autoPong
+
+  for (step in 0u64 until 1024u64) {
+    val unread = stream.unreadBytes()
+    val parsed = parseAndValidateServerResponse(unread, expectedKey)
+    when (parsed) {
+      is Err -> {
+        stream.close(net)
+        return Err(parsed.error.share())
+      }
+      is Ok -> {
+        val resp = parsed.value.share()
+        if (resp != null) {
+          stream.consumeRx(resp.consumedLen)
+          return Ok(WsConn(
+            stream,
+            WsRole.Client,
+            resp.protocol.share(),
+            requestPath,
+            newFragmentAssembler(maxMessageLen),
+            maxFrameLen,
+            ioTimeoutMs,
+            autoPong,
+            false,
+            false
+          ))
+        }
+        val rd = stream.readMoreAsync(net)
+        when (rd) {
+          is Ok -> {}
+          is Err -> {
+            stream.close(net)
+            return Err("failed reading WebSocket handshake response: ${rd.error}")
+          }
+        }
+      }
+    }
+  }
+  stream.close(net)
+  Err("WebSocket handshake response incomplete")
+}
+
+// Connect to a parsed `WsUrl` asynchronously and complete the RFC 6455 handshake.
+suspend fun wsConnectAsync(
+  net: &mut Net,
+  rng: &mut Rng,
+  url: &WsUrl,
+  cfg: &WsConfig
+): Result<WsConn, String> {
+  val startRes = wsConnectStartAsync(net, rng, url, cfg)
+  val pending = when (startRes) {
+    is Ok -> startRes.value.share()
+    is Err -> return Err(startRes.error.share())
+  }
+  wsConnectFinishAsync(pending, net)
+}
+
+// Connect to a WebSocket URL string asynchronously with custom `WsConfig`.
+suspend fun wsConnectUrlAsyncWith(
+  net: &mut Net,
+  rng: &mut Rng,
+  urlStr: &String,
+  cfg: &WsConfig
+): Result<WsConn, String> {
+  val uRes = parseWsUrl(urlStr)
+  val url = when (uRes) {
+    is Ok -> uRes.value.share()
+    is Err -> return Err(uRes.error.share())
+  }
+  wsConnectAsync(net, rng, url, cfg)
+}
+
+// Connect to a WebSocket URL string asynchronously with default configuration.
+suspend fun wsConnectUrlAsync(
+  net: &mut Net,
+  rng: &mut Rng,
+  urlStr: &String
+): Result<WsConn, String> {
+  val cfg = defaultWsConfig()
+  wsConnectUrlAsyncWith(net, rng, urlStr, cfg)
+}
+
+// ---- Async server accept & handshake ------------------------------------------------------
+
+suspend fun wsAcceptStreamAsync(
+  streamIn: WsStream,
+  net: &mut Net,
+  cfg: &WsConfig
+): Result<WsConn, String> {
+  var stream = streamIn
+  for (step in 0u64 until 1024u64) {
+    val unread = stream.unreadBytes()
+    val parsed = parseClientUpgradeRequest(unread)
+    when (parsed) {
+      is Err -> {
+        val reason = parsed.error.share()
+        val badResp = encodeHttpBadRequest(reason)
+        stream.writeAllAsync(net, badResp)
+        stream.close(net)
+        return Err("invalid WebSocket client handshake: $reason")
+      }
+      is Ok -> {
+        val req = parsed.value.share()
+        if (req != null) {
+          val selectedProto = selectSubprotocol(req.protocols, cfg.protocols)
+          val resp = encodeServerHandshakeResponse(req.key, selectedProto, cfg.extraHeaders)
+          val wr = stream.writeAllAsync(net, resp)
+          when (wr) {
+            is Ok -> {}
+            is Err -> {
+              stream.close(net)
+              return Err("failed to send 101 handshake response: ${wr.error}")
+            }
+          }
+          stream.consumeRx(req.consumedLen)
+          return Ok(WsConn(
+            stream,
+            WsRole.Server,
+            selectedProto,
+            req.path.share(),
+            newFragmentAssembler(cfg.maxMessageLen),
+            cfg.maxFrameLen,
+            cfg.ioTimeoutMs,
+            cfg.autoPong,
+            false,
+            false
+          ))
+        }
+        val rd = stream.readMoreAsync(net)
+        when (rd) {
+          is Ok -> {}
+          is Err -> {
+            stream.close(net)
+            return Err("failed reading client handshake request: ${rd.error}")
+          }
+        }
+      }
+    }
+  }
+  stream.close(net)
+  Err("client WebSocket handshake incomplete")
+}
+
+// Accept the next TCP connection on `server` asynchronously and complete the RFC 6455 handshake.
+suspend fun wsAcceptAsync(server: &WsServer, net: &mut Net): Result<WsConn, String> {
+  if (server.listener == 0u64) {
+    return Err("WebSocket server listener is closed")
+  }
+  val c = net.acceptAsync(server.listener)
+  if (c == 0u64 || c == fsFail) {
+    return Err("failed to accept TCP connection on port ${server.port}")
+  }
+  net.setNoDelay(c, 1u64)
+  val stream = wsStreamFromAccepted(c)
+  wsAcceptStreamAsync(stream, net, server.cfg)
+}
+
+// ---- Async WsConn send / recv methods -----------------------------------------------------
+
+private suspend fun wsConnWriteRawAsync(
+  conn: &mut WsConn,
+  net: &mut Net,
+  wire: &Bytes
+): Result<Bool, String> {
+  var st = conn.stream.share()
+  val role = conn.role
+  val proto = conn.protocol.share()
+  val path = conn.requestPath.share()
+  val asm = conn.assembler.share()
+  val maxFrame = conn.maxFrameLen
+  val timeout = conn.ioTimeoutMs
+  val autoPong = conn.autoPong
+  val closeSent = conn.closeSent
+  val closeRecv = conn.closeReceived
+  conn = WsConn(
+    wsStreamClosed(),
+    role,
+    "",
+    "",
+    newFragmentAssembler(maxFrame),
+    maxFrame,
+    timeout,
+    autoPong,
+    closeSent,
+    closeRecv
+  )
+  val wr = st.writeAllAsync(net, wire)
+  conn = WsConn(st, role, proto, path, asm, maxFrame, timeout, autoPong, closeSent, closeRecv)
+  wr
+}
+
+suspend fun WsConn.sendFrameAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  fin: Bool,
+  opcode: U8,
+  payload: &Bytes
+): Result<Bool, String> {
+  if (!this.isOpen()) { return Err("WebSocket connection is closed") }
+  if (isControlOpcode(opcode)) {
+    if (!fin) { return Err("control frame must have FIN=1") }
+    if (payload.len > 125u64) { return Err("control frame payload exceeds 125 bytes") }
+  }
+  val wire = if (this.role == WsRole.Client) {
+    val mask = genMaskKey(rng)
+    encodeMaskedFrame(fin, opcode, mask, payload)
+  } else {
+    encodeUnmaskedFrame(fin, opcode, payload)
+  }
+  wsConnWriteRawAsync(this, net, wire)
+}
+
+suspend fun WsConn.sendTextAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  text: &String
+): Result<Bool, String> {
+  this.sendFrameAsync(net, rng, true, OP_TEXT, text.utf8)
+}
+
+suspend fun WsConn.sendBinaryAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  payload: &Bytes
+): Result<Bool, String> {
+  this.sendFrameAsync(net, rng, true, OP_BINARY, payload)
+}
+
+private suspend fun sendFragmentedAsync(
+  conn: &mut WsConn,
+  net: &mut Net,
+  rng: &mut Rng,
+  initialOp: U8,
+  payload: &Bytes,
+  chunkSize: U64
+): Result<Bool, String> {
+  val step = if (chunkSize == 0u64) { 1024u64 } else { chunkSize }
+  if (payload.len <= step) {
+    return conn.sendFrameAsync(net, rng, true, initialOp, payload)
+  }
+  var off = 0u64
+  var first = true
+  while (off < payload.len) {
+    val rem = payload.len - off
+    val take = if (rem > step) { step } else { rem }
+    val fin = off + take >= payload.len
+    val op = if (first) { initialOp } else { OP_CONT }
+    val chunk = payload.sub(off, take).toBuf()
+    val r = conn.sendFrameAsync(net, rng, fin, op, chunk)
+    when (r) {
+      is Ok -> {}
+      is Err -> return Err(r.error.share())
+    }
+    first = false
+    off = off + take
+  }
+  Ok(true)
+}
+
+suspend fun WsConn.sendFragmentedTextAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  text: &String,
+  chunkSize: U64
+): Result<Bool, String> {
+  sendFragmentedAsync(this, net, rng, OP_TEXT, text.utf8, chunkSize)
+}
+
+suspend fun WsConn.sendFragmentedBinaryAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  payload: &Bytes,
+  chunkSize: U64
+): Result<Bool, String> {
+  sendFragmentedAsync(this, net, rng, OP_BINARY, payload, chunkSize)
+}
+
+suspend fun WsConn.sendPingAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  payload: &Bytes
+): Result<Bool, String> {
+  this.sendFrameAsync(net, rng, true, OP_PING, payload)
+}
+
+suspend fun WsConn.sendPongAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  payload: &Bytes
+): Result<Bool, String> {
+  this.sendFrameAsync(net, rng, true, OP_PONG, payload)
+}
+
+suspend fun WsConn.sendCloseAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  code: U16,
+  reason: &String
+): Result<Bool, String> {
+  if (this.closeSent) { return Ok(true) }
+  val body = encodeClosePayload(code, reason)
+  val r = this.sendFrameAsync(net, rng, true, OP_CLOSE, body)
+  when (r) {
+    is Ok -> {
+      this = WsConn(
+        this.stream.share(),
+        this.role,
+        this.protocol.share(),
+        this.requestPath.share(),
+        this.assembler.share(),
+        this.maxFrameLen,
+        this.ioTimeoutMs,
+        this.autoPong,
+        true,
+        this.closeReceived
+      )
+      Ok(true)
+    }
+    is Err -> Err(r.error.share())
+  }
+}
+
+suspend fun WsConn.recvFrameAsync(&mut this, net: &mut Net): Result<WsFrame, String> {
+  val maxLen = this.maxFrameLen
+  val timeoutMs = this.ioTimeoutMs
+  val role = this.role
+
+  for (step in 0u64 until 1048576u64) {
+    val dec = tryDecodeFrame(this.stream.rxBuf, this.stream.rxPos, maxLen)
+    when (dec) {
+      is WsFrameDecodeResult.Frame -> {
+        val consumed = dec.nextPos - this.stream.rxPos
+        val frame = dec.frame.share()
+        var st = this.stream.share()
+        val proto = this.protocol.share()
+        val path = this.requestPath.share()
+        val asm = this.assembler.share()
+        val autoPong = this.autoPong
+        val closeSent = this.closeSent
+        val closeRecv = this.closeReceived
+        this = WsConn(
+          wsStreamClosed(),
+          role,
+          "",
+          "",
+          newFragmentAssembler(maxLen),
+          maxLen,
+          timeoutMs,
+          autoPong,
+          closeSent,
+          closeRecv
+        )
+        st.consumeRx(consumed)
+        this = WsConn(st, role, proto, path, asm, maxLen, timeoutMs, autoPong, closeSent, closeRecv)
+
+        if (role == WsRole.Server && !frame.masked) {
+          return Err("protocol error: client sent unmasked frame")
+        }
+        if (role == WsRole.Client && frame.masked) {
+          return Err("protocol error: server sent masked frame")
+        }
+        return Ok(frame)
+      }
+      is WsFrameDecodeResult.ProtocolError -> {
+        return Err("protocol error (${dec.closeCode}): ${dec.reason}")
+      }
+      is WsFrameDecodeResult.Incomplete -> {
+        var st = this.stream.share()
+        val proto = this.protocol.share()
+        val path = this.requestPath.share()
+        val asm = this.assembler.share()
+        val autoPong = this.autoPong
+        val closeSent = this.closeSent
+        val closeRecv = this.closeReceived
+        this = WsConn(
+          wsStreamClosed(),
+          role,
+          "",
+          "",
+          newFragmentAssembler(maxLen),
+          maxLen,
+          timeoutMs,
+          autoPong,
+          closeSent,
+          closeRecv
+        )
+        val rd = st.readMoreAsync(net)
+        this = WsConn(st, role, proto, path, asm, maxLen, timeoutMs, autoPong, closeSent, closeRecv)
+        when (rd) {
+          is Ok -> {}
+          is Err -> return Err(rd.error.share())
+        }
+      }
+    }
+  }
+  Err("exceeded maximum frame decode iterations")
+}
+
+suspend fun WsConn.recvMessageAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng
+): Result<WsMessage, String> {
+  for (step in 0u64 until 1048576u64) {
+    val fr = this.recvFrameAsync(net)
+    val frame = when (fr) {
+      is Ok -> fr.value.share()
+      is Err -> return Err(fr.error.share())
+    }
+
+    var asm = this.assembler.share()
+    val maxMsg = asm.maxMessageLen
+    val st = this.stream.share()
+    val role = this.role
+    val proto = this.protocol.share()
+    val path = this.requestPath.share()
+    val maxFrame = this.maxFrameLen
+    val timeout = this.ioTimeoutMs
+    val autoPong = this.autoPong
+    val closeSent = this.closeSent
+    val closeRecv = this.closeReceived
+    this = WsConn(
+      wsStreamClosed(),
+      role,
+      "",
+      "",
+      newFragmentAssembler(maxMsg),
+      maxFrame,
+      timeout,
+      autoPong,
+      closeSent,
+      closeRecv
+    )
+    val fed = asm.feed(frame)
+    this = WsConn(st, role, proto, path, asm, maxFrame, timeout, autoPong, closeSent, closeRecv)
+
+    when (fed) {
+      is Err -> return Err(fed.error.share())
+      is Ok -> {
+        val maybeMsg = fed.value.share()
+        if (maybeMsg != null) {
+          val msg: WsMessage = maybeMsg
+          when (msg) {
+            is WsMessage.Ping -> {
+              if (this.autoPong) {
+                val pr = this.sendPongAsync(net, rng, msg.bytes)
+                when (pr) {
+                  is Ok -> {}
+                  is Err -> return Err(pr.error.share())
+                }
+              } else {
+                return Ok(msg)
+              }
+            }
+            is WsMessage.Close -> {
+              val code = msg.code
+              val reason = msg.reason.share()
+              this = WsConn(
+                this.stream.share(),
+                this.role,
+                this.protocol.share(),
+                this.requestPath.share(),
+                this.assembler.share(),
+                this.maxFrameLen,
+                this.ioTimeoutMs,
+                this.autoPong,
+                this.closeSent,
+                true
+              )
+              if (!this.closeSent) {
+                val echoCode = if (code == CLOSE_NO_STATUS) { CLOSE_NORMAL } else { code }
+                this.sendCloseAsync(net, rng, echoCode, "")
+              }
+              return Ok(WsMessage.Close(code, reason))
+            }
+            else -> return Ok(msg)
+          }
+        }
+      }
+    }
+  }
+  Err("exceeded maximum message receive iterations")
+}

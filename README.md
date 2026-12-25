@@ -1,23 +1,28 @@
 # clever-ws
 
-Pure CleverLang RFC 6455 WebSocket **client & server** library (`ws://` over plain TCP and `wss://` over pure-CleverLang TLS 1.3 via `tls13`).
+Pure CleverLang RFC 6455 WebSocket **client & multi-client server** library (`ws://` over plain TCP and `wss://` over pure-CleverLang TLS 1.3 via `tls13`).
 
 - **Zero `unsafe`**, **zero `extern`** in `src/*.clvr`
-- **RFC 3174 SHA-1** + **RFC 6455 §1.3** `Sec-WebSocket-Accept` derivation
-- **Full RFC 6455 binary framing**: 7-bit, 16-bit (`126`), and 64-bit (`127`) payload lengths, XOR masking/unmasking, strict RSV/control-frame/mask-direction enforcement
-- **Fragmented message reassembly** (`WsFragmentAssembler`) including interleaved Ping/Pong/Close control frames mid-fragmentation
-- **HTTP/1.1 Upgrade handshake** for both clients (`wsConnect`, `wsConnectUrl`) and servers (`wsListen`, `wsAccept`) with case-insensitive header parsing and subprotocol negotiation
-- **TLS 1.3 (`wss://`)** client transport via CleverLang's sans-I/O `tls13` package
+- **Concurrent Multi-Client `WsHub` Server**: non-blocking `Net.poller()` event loop with incremental per-peer HTTP/1.1 Upgrade & RFC 6455 frame state machines, per-peer outbound write queues (`txBuf`), **rooms** (`joinRoom`/`leaveRoom`), and zero-reencode **broadcast** (`broadcastAll`/`broadcastRoom`)
+- **M:N `suspend` Async API**: `wsConnectAsync`, `wsAcceptAsync`, `sendTextAsync`, `sendBinaryAsync`, `recvMessageAsync` built on CleverLang's native `std.async`
+- **Fluent Builders**: `wsClient(url)` and `wsServer()` for clean, declarative configuration
+- **Full RFC 6455 + RFC 3174 compliance**: SHA-1 `Sec-WebSocket-Accept`, 7/16/64-bit payload lengths, XOR masking, fragmented message reassembly with interleaved Ping/Pong/Close, auto-Pong, and TLS 1.3 (`wss://`)
 
 ## Quickstart
 
-### Client
+### Fluent Client (`wsClient`)
 
 ```clever
 import clever_ws.*
 
 fun runClient(net: &mut Net, rng: &mut Rng, out: &mut Out): U64 {
-  val connRes = wsConnectUrl(net, rng, "ws://127.0.0.1:8080/chat")
+  val connRes = wsClient("ws://127.0.0.1:8080/chat")
+    .header("Authorization", "Bearer my-token")
+    .subprotocol("chat.v1")
+    .maxPayload(1048576u64)
+    .timeoutMs(5000u64)
+    .connect(net, rng)
+
   var conn = when (connRes) {
     is Ok -> connRes.value.share()
     is Err -> {
@@ -26,18 +31,14 @@ fun runClient(net: &mut Net, rng: &mut Rng, out: &mut Out): U64 {
     }
   }
 
-  val sent = conn.sendText(net, rng, "Hello from clever-ws!")
-  when (sent) {
-    is Ok -> {}
-    is Err -> { conn.close(net); return 1u64 }
-  }
+  conn.sendText(net, rng, "Hello from clever-ws v0.2.0!")
 
   val recvRes = conn.recvMessage(net, rng)
   when (recvRes) {
     is Ok -> {
       val msg = recvRes.value.share()
       when (msg) {
-        is WsMessage.Text -> out.println("echo: ${msg.text}")
+        is WsMessage.Text -> out.println("received: ${msg.text}")
         is WsMessage.Binary -> out.println("binary (${msg.bytes.len} bytes)")
         is WsMessage.Close -> out.println("closed: ${msg.code} ${msg.reason}")
         else -> {}
@@ -52,57 +53,121 @@ fun runClient(net: &mut Net, rng: &mut Rng, out: &mut Out): U64 {
 }
 ```
 
-For `wss://`, configure TLS 1.3 CA trust anchors via `WsConfig`:
+For `wss://`, add one or more DER-encoded CA trust anchors via `.caAnchor(caDerBytes)`:
 
 ```clever
-var anchors = Buf<Bytes>()
-anchors.push(caDerBytes)
-val cfg = defaultWsConfig().withCaAnchors(anchors)
-val connRes = wsConnectUrlWith(net, rng, "wss://echo.example.com/ws", cfg)
+val connRes = wsClient("wss://echo.example.com/ws")
+  .caAnchor(caDerBytes)
+  .timeoutMs(10000u64)
+  .connect(net, rng)
 ```
 
-### Server
+### Multi-Client Multiplayer / Room Server (`WsHub`)
+
+`WsHub` handles hundreds or thousands of simultaneous WebSocket clients in a single non-blocking `Net.poller()` event loop:
 
 ```clever
 import clever_ws.*
 
-fun runEchoServer(net: &mut Net, rng: &mut Rng, out: &mut Out): U64 {
-  val srvRes = wsListen(net, 8080u64)
-  var server = when (srvRes) {
-    is Ok -> srvRes.value.share()
+fun runChatHub(net: &mut Net, out: &mut Out): U64 {
+  val hubRes = wsServer()
+    .bindAddr("0.0.0.0")
+    .port(8080u64)
+    .subprotocol("chat.v1")
+    .maxPayload(1048576u64)
+    .autoPong(true)
+    .maxConnections(4096u64)
+    .listenHub(net)
+
+  var hub = when (hubRes) {
+    is Ok -> hubRes.value.share()
     is Err -> {
-      out.println("listen failed: ${srvRes.error}")
+      out.println("listenHub failed: ${hubRes.error}")
       return 1u64
     }
   }
 
-  val accRes = wsAccept(server, net)
-  var conn = when (accRes) {
-    is Ok -> accRes.value.share()
-    is Err -> {
-      server.close(net)
-      out.println("accept failed: ${accRes.error}")
-      return 1u64
-    }
-  }
-
-  // `recvMessage` automatically replies Pong to Ping and echoes Close on shutdown.
-  val r = conn.recvMessage(net, rng)
-  when (r) {
-    is Ok -> {
-      val msg = r.value.share()
-      when (msg) {
-        is WsMessage.Text -> { conn.sendText(net, rng, msg.text) }
-        is WsMessage.Binary -> { conn.sendBinary(net, rng, msg.bytes) }
-        else -> {}
+  while (true) {
+    val events = hub.poll(net, 50u64)
+    for (i in 0u64 until events.len) {
+      val ev = events[i].share()
+      when (ev) {
+        is WsEvent.Connected -> {
+          hub.joinRoom(ev.connId, "lobby")
+          hub.sendText(net, ev.connId, "Welcome to lobby!")
+        }
+        is WsEvent.Message -> {
+          // Relay to everyone else in "lobby" (excluding sender)
+          hub.broadcastRoom(net, "lobby", ev.msg, ev.connId)
+        }
+        is WsEvent.Disconnected -> {
+          // Peer is automatically removed from all rooms
+          out.println("peer ${ev.connId} left (${ev.code}: ${ev.reason})")
+        }
+        is WsEvent.Error -> {
+          out.println("peer ${ev.connId} error: ${ev.reason}")
+        }
       }
+    }
+  }
+
+  hub.shutdown(net)
+  0u64
+}
+```
+
+### `suspend` Async Client & Server (`std.async`)
+
+Use CleverLang's native M:N coroutine scheduler for async WebSocket tasks:
+
+```clever
+import clever_ws.*
+
+suspend fun asyncClientTask(net: &mut Net, rng: &mut Rng): Result<String, String> {
+  val connRes = wsClient("ws://127.0.0.1:8080/ws")
+    .subprotocol("echo.v1")
+    .connectAsync(net, rng)
+
+  var conn = when (connRes) {
+    is Ok -> connRes.value.share()
+    is Err -> return Err(connRes.error.share())
+  }
+
+  val s = conn.sendTextAsync(net, rng, "hello async!")
+  when (s) {
+    is Ok -> {}
+    is Err -> { conn.close(net); return Err(s.error.share()) }
+  }
+
+  val r = conn.recvMessageAsync(net, rng)
+  conn.close(net)
+  when (r) {
+    is Ok -> when (r.value) {
+      is WsMessage.Text -> Ok(r.value.text.share())
+      else -> Err("unexpected message kind")
+    }
+    is Err -> Err(r.error.share())
+  }
+}
+
+suspend fun asyncAcceptOne(server: &WsServer, net: &mut Net, rng: &mut Rng) {
+  val accRes = wsAcceptAsync(server, net)
+  when (accRes) {
+    is Ok -> {
+      var conn = accRes.value.share()
+      val r = conn.recvMessageAsync(net, rng)
+      when (r) {
+        is Ok -> when (r.value) {
+          is WsMessage.Text -> { conn.sendTextAsync(net, rng, r.value.text) }
+          is WsMessage.Binary -> { conn.sendBinaryAsync(net, rng, r.value.bytes) }
+          else -> {}
+        }
+        is Err -> {}
+      }
+      conn.close(net)
     }
     is Err -> {}
   }
-
-  conn.close(net)
-  server.close(net)
-  0u64
 }
 ```
 
@@ -112,7 +177,11 @@ fun runEchoServer(net: &mut Net, rng: &mut Rng, out: &mut Out): U64 {
 $env:CLEVER_CACHE = "$HOME\.clever"
 clever lock --accept
 clever check src/conn.clvr
+clever check src/hub.clvr
+clever check src/async_conn.clvr
+clever check src/builder.clvr
 clever check examples/loopback_test.clvr
+clever check examples/hub_multi_client_test.clvr
 clever test src/laws.clvr --n 100
 ```
 
@@ -126,5 +195,9 @@ clever test src/laws.clvr --n 100
 | `src/handshake.clvr` | `parseWsUrl`, client & server HTTP/1.1 Upgrade codecs and validators |
 | `src/transport.clvr` | `WsStream` over plain TCP, TLS 1.3 (`wss://`), and accepted server sockets |
 | `src/conn.clvr` | `WsConfig`, `WsConn`, `WsServer`, `wsConnect`/`wsConnectUrl`, `wsListen`/`wsAccept` |
-| `src/laws.clvr` | Property-based and RFC 3174 / RFC 6455 specification test laws |
-| `examples/loopback_test.clvr` | Full end-to-end TCP loopback client <-> server test suite |
+| `src/hub.clvr` | Concurrent non-blocking `WsHub` over `Net.poller()`, rooms & broadcast, sans-I/O peer state machine |
+| `src/async_conn.clvr` | `suspend` async API (`wsConnectAsync`, `wsAcceptAsync`, `sendTextAsync`, `sendBinaryAsync`, `recvMessageAsync`) |
+| `src/builder.clvr` | Fluent `WsClientBuilder` (`wsClient`) and `WsServerBuilder` (`wsServer`) |
+| `src/laws.clvr` | Property-based and deterministic RFC 3174 / RFC 6455 / `WsHub` / builder laws |
+| `examples/loopback_test.clvr` | End-to-end TCP loopback client <-> server test suite |
+| `examples/hub_multi_client_test.clvr` | 3-client concurrent `WsHub` rooms/broadcast/auto-Pong/close TCP loopback test |

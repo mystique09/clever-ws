@@ -1,0 +1,143 @@
+package clever_ws
+
+// Ergonomic fluent builders for WebSocket clients (`wsClient`) and servers (`wsServer`).
+// Zero `unsafe`, zero `extern`.
+
+// ---- WsClientBuilder ----------------------------------------------------------------------
+
+data WsClientBuilder(
+  val targetUrl: String,
+  val cfg: WsConfig
+)
+
+// Start building a WebSocket client connection to `url` (`ws://` or `wss://`).
+fun wsClient(url: &String): WsClientBuilder =
+  WsClientBuilder(url.share(), defaultWsConfig())
+
+// Add a custom HTTP request header sent during the Upgrade handshake.
+fun WsClientBuilder.header(this, k: &String, v: &String): WsClientBuilder {
+  var hdrs = this.cfg.extraHeaders.share()
+  hdrs.push(WsHeader(k.share(), v.share()))
+  WsClientBuilder(this.targetUrl.share(), this.cfg.clone().withExtraHeaders(hdrs))
+}
+
+// Add a proposed `Sec-WebSocket-Protocol` subprotocol (may be called multiple times).
+fun WsClientBuilder.subprotocol(this, proto: &String): WsClientBuilder {
+  var protos = this.cfg.protocols.share()
+  protos.push(proto.share())
+  WsClientBuilder(this.targetUrl.share(), this.cfg.clone().withProtocols(protos))
+}
+
+// Set the maximum payload size in bytes for both frames and assembled messages.
+fun WsClientBuilder.maxPayload(this, bytes: U64): WsClientBuilder {
+  val nextCfg = this.cfg.clone().withMaxFrameLen(bytes).withMaxMessageLen(bytes)
+  WsClientBuilder(this.targetUrl.share(), nextCfg)
+}
+
+// Set both connect and I/O timeouts in milliseconds.
+fun WsClientBuilder.timeoutMs(this, ms: U64): WsClientBuilder {
+  val nextCfg = this.cfg.clone().withConnectTimeoutMs(ms).withIoTimeoutMs(ms)
+  WsClientBuilder(this.targetUrl.share(), nextCfg)
+}
+
+// Enable or disable automatic Pong replies to incoming Ping frames.
+fun WsClientBuilder.autoPong(this, on: Bool): WsClientBuilder =
+  WsClientBuilder(this.targetUrl.share(), this.cfg.clone().withAutoPong(on))
+
+// Add a DER-encoded TLS 1.3 CA trust anchor for `wss://` connections.
+fun WsClientBuilder.caAnchor(this, der: &Bytes): WsClientBuilder {
+  var anchors = this.cfg.caAnchors.share()
+  anchors.push(der.toBuf())
+  WsClientBuilder(this.targetUrl.share(), this.cfg.clone().withCaAnchors(anchors))
+}
+
+// Set the current Unix timestamp in seconds for TLS 1.3 certificate validity checks.
+fun WsClientBuilder.nowSecs(this, secs: U64): WsClientBuilder =
+  WsClientBuilder(this.targetUrl.share(), this.cfg.clone().withNowSecs(secs))
+
+// Inspect the resulting `WsConfig` without opening a socket.
+fun WsClientBuilder.buildConfig(&this): WsConfig = this.cfg.clone()
+
+// Connect synchronously and complete the RFC 6455 handshake.
+fun WsClientBuilder.connect(this, net: &mut Net, rng: &mut Rng): Result<WsConn, String> =
+  wsConnectUrlWith(net, rng, this.targetUrl, this.cfg)
+
+// Phase-1 non-blocking start (opens socket & writes Upgrade request; finish via `wsConnectFinish`).
+fun WsClientBuilder.connectStart(this, net: &mut Net, rng: &mut Rng): Result<WsPendingClient, String> {
+  val uRes = parseWsUrl(this.targetUrl)
+  val url = when (uRes) {
+    is Ok -> uRes.value.share()
+    is Err -> return Err(uRes.error.share())
+  }
+  wsConnectStart(net, rng, url, this.cfg)
+}
+
+// Connect asynchronously (`suspend`) over CleverLang's M:N async runtime.
+suspend fun WsClientBuilder.connectAsync(this, net: &mut Net, rng: &mut Rng): Result<WsConn, String> =
+  wsConnectUrlAsyncWith(net, rng, this.targetUrl, this.cfg)
+
+// ---- WsServerBuilder ----------------------------------------------------------------------
+
+data WsServerBuilder(
+  val addr: String,
+  val listenPort: U64,
+  val maxConns: U64,
+  val cfg: WsConfig
+)
+
+// Start building a WebSocket server (defaults: `127.0.0.1:8080`, max 4096 connections).
+fun wsServer(): WsServerBuilder =
+  WsServerBuilder("127.0.0.1", 8080u64, 4096u64, defaultWsConfig())
+
+// Set the bind interface address (e.g. `"0.0.0.0"`, `"127.0.0.1"`, `"::"`).
+fun WsServerBuilder.bindAddr(this, addr: &String): WsServerBuilder =
+  WsServerBuilder(addr.share(), this.listenPort, this.maxConns, this.cfg.clone())
+
+// Set the TCP listen port (`0` selects an ephemeral OS-assigned port).
+fun WsServerBuilder.port(this, p: U64): WsServerBuilder =
+  WsServerBuilder(this.addr.share(), p, this.maxConns, this.cfg.clone())
+
+// Add a supported `Sec-WebSocket-Protocol` subprotocol.
+fun WsServerBuilder.subprotocol(this, proto: &String): WsServerBuilder {
+  var protos = this.cfg.protocols.share()
+  protos.push(proto.share())
+  WsServerBuilder(this.addr.share(), this.listenPort, this.maxConns, this.cfg.clone().withProtocols(protos))
+}
+
+// Add an extra HTTP header included in every `101 Switching Protocols` response.
+fun WsServerBuilder.header(this, k: &String, v: &String): WsServerBuilder {
+  var hdrs = this.cfg.extraHeaders.share()
+  hdrs.push(WsHeader(k.share(), v.share()))
+  WsServerBuilder(this.addr.share(), this.listenPort, this.maxConns, this.cfg.clone().withExtraHeaders(hdrs))
+}
+
+// Set the maximum payload size in bytes for frames and assembled messages.
+fun WsServerBuilder.maxPayload(this, bytes: U64): WsServerBuilder {
+  val nextCfg = this.cfg.clone().withMaxFrameLen(bytes).withMaxMessageLen(bytes)
+  WsServerBuilder(this.addr.share(), this.listenPort, this.maxConns, nextCfg)
+}
+
+// Set the server I/O timeout in milliseconds.
+fun WsServerBuilder.timeoutMs(this, ms: U64): WsServerBuilder {
+  val nextCfg = this.cfg.clone().withIoTimeoutMs(ms)
+  WsServerBuilder(this.addr.share(), this.listenPort, this.maxConns, nextCfg)
+}
+
+// Enable or disable automatic Pong replies to incoming Ping frames.
+fun WsServerBuilder.autoPong(this, on: Bool): WsServerBuilder =
+  WsServerBuilder(this.addr.share(), this.listenPort, this.maxConns, this.cfg.clone().withAutoPong(on))
+
+// Set the maximum number of simultaneous client connections allowed by `WsHub`.
+fun WsServerBuilder.maxConnections(this, n: U64): WsServerBuilder =
+  WsServerBuilder(this.addr.share(), this.listenPort, n, this.cfg.clone())
+
+// Inspect the resulting `WsConfig` without binding a socket.
+fun WsServerBuilder.buildConfig(&this): WsConfig = this.cfg.clone()
+
+// Bind a classic accept-loop `WsServer` listener.
+fun WsServerBuilder.listen(this, net: &mut Net): Result<WsServer, String> =
+  wsListenOn(net, this.addr, this.listenPort, this.cfg)
+
+// Bind a concurrent non-blocking multi-client `WsHub` over `Net.poller()`.
+fun WsServerBuilder.listenHub(this, net: &mut Net): Result<WsHub, String> =
+  wsHubListenOn(net, this.addr, this.listenPort, this.maxConns, this.cfg)

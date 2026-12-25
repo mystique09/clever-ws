@@ -1,0 +1,280 @@
+import clever_ws.*
+
+// End-to-end multi-client concurrent TCP loopback integration test for `WsHub` + builders:
+// Exercises 3 simultaneous WebSocket clients over real OS TCP loopback (`127.0.0.1`):
+// 1. Bind `WsHub` via `wsServer().bindAddr("127.0.0.1").port(0u64)...listenHub(net)`
+// 2. Connect 3 clients concurrently via `wsClient(...)` fluent builder
+// 3. Complete all 3 HTTP/1.1 Upgrade handshakes non-blockingly via `hub.poll`
+// 4. Join rooms ("lobby" = all 3, "raid-1" = clients 1 & 2)
+// 5. Room broadcast excluding sender (`broadcastRoom` with `excludeConnId`)
+// 6. Auto-Pong on interleaved Ping + `broadcastAll` binary frame to all 3 clients
+// 7. Explicit `leaveRoom` + graceful RFC 6455 Close handshake & automatic room cleanup
+// 8. Clean `hub.shutdown(net)`
+
+private fun fail(out: &mut Out, msg: &String): U64 {
+  out.write(b"FAIL: ")
+  out.write(msg.utf8)
+  out.write(b"\n")
+  1u64
+}
+
+private fun pass(out: &mut Out, msg: &String) {
+  out.write(b"PASS: ")
+  out.write(msg.utf8)
+  out.write(b"\n")
+}
+
+private fun pollUntilOpen(
+  hub: &mut WsHub,
+  net: &mut Net,
+  wantOpen: U64,
+  connectedIds: &mut Buf<U64>
+): Bool {
+  for (tick in 0u64 until 100u64) {
+    val evs = hub.poll(net, 20u64)
+    for (i in 0u64 until evs.len) {
+      val ev = evs[i].share()
+      when (ev) {
+        is WsEvent.Connected -> { connectedIds.push(ev.connId) }
+        else -> {}
+      }
+    }
+    if (hub.openPeerCount() >= wantOpen) { return true }
+  }
+  hub.openPeerCount() >= wantOpen
+}
+
+private fun runMultiClientHubSuite(net: &mut Net, rng: &mut Rng, out: &mut Out): U64 {
+  // 1. Build & start non-blocking multi-client WsHub via WsServerBuilder
+  val hubRes = wsServer()
+    .bindAddr("127.0.0.1")
+    .port(0u64)
+    .subprotocol("game.v1")
+    .header("X-Hub", "clever-ws-v0.2")
+    .maxPayload(1048576u64)
+    .autoPong(true)
+    .maxConnections(64u64)
+    .listenHub(net)
+
+  var hub = when (hubRes) {
+    is Ok -> hubRes.value.share()
+    is Err -> return fail(out, "listenHub failed: ${hubRes.error}")
+  }
+  val port = hub.port()
+  pass(out, "WsHub listening non-blockingly on 127.0.0.1:$port")
+
+  val url1 = "ws://127.0.0.1:$port/game?player=alice"
+  val url2 = "ws://127.0.0.1:$port/game?player=bob"
+  val url3 = "ws://127.0.0.1:$port/game?player=carol"
+
+  // 2. Initiate all 3 client TCP connections + Upgrade requests concurrently!
+  val p1Res = wsClient(url1).header("X-Player", "alice").subprotocol("game.v1").timeoutMs(5000u64).connectStart(net, rng)
+  val p2Res = wsClient(url2).header("X-Player", "bob").subprotocol("game.v1").timeoutMs(5000u64).connectStart(net, rng)
+  val p3Res = wsClient(url3).header("X-Player", "carol").subprotocol("game.v1").timeoutMs(5000u64).connectStart(net, rng)
+
+  val p1 = when (p1Res) { is Ok -> p1Res.value.share(); is Err -> { hub.shutdown(net); return fail(out, "client 1 connectStart: ${p1Res.error}") } }
+  val p2 = when (p2Res) { is Ok -> p2Res.value.share(); is Err -> { hub.shutdown(net); return fail(out, "client 2 connectStart: ${p2Res.error}") } }
+  val p3 = when (p3Res) { is Ok -> p3Res.value.share(); is Err -> { hub.shutdown(net); return fail(out, "client 3 connectStart: ${p3Res.error}") } }
+
+  // 3. Pump WsHub non-blocking event loop until all 3 peers finish HTTP/1.1 Upgrade
+  var connIds = Buf<U64>()
+  if (!pollUntilOpen(hub, net, 3u64, connIds) || connIds.len != 3u64) {
+    hub.shutdown(net)
+    return fail(out, "expected 3 open peers on WsHub, got ${hub.openPeerCount()}")
+  }
+
+  val c1Res = wsConnectFinish(p1, net)
+  val c2Res = wsConnectFinish(p2, net)
+  val c3Res = wsConnectFinish(p3, net)
+  var cli1 = when (c1Res) { is Ok -> c1Res.value.share(); is Err -> { hub.shutdown(net); return fail(out, "cli1 finish: ${c1Res.error}") } }
+  var cli2 = when (c2Res) { is Ok -> c2Res.value.share(); is Err -> { cli1.close(net); hub.shutdown(net); return fail(out, "cli2 finish: ${c2Res.error}") } }
+  var cli3 = when (c3Res) { is Ok -> c3Res.value.share(); is Err -> { cli1.close(net); cli2.close(net); hub.shutdown(net); return fail(out, "cli3 finish: ${c3Res.error}") } }
+
+  if (cli1.protocol != "game.v1" || cli2.protocol != "game.v1" || cli3.protocol != "game.v1") {
+    cli1.close(net); cli2.close(net); cli3.close(net); hub.shutdown(net)
+    return fail(out, "subprotocol negotiation mismatch across 3 clients")
+  }
+  pass(out, "3 simultaneous WebSocket clients upgraded concurrently on WsHub (proto=game.v1)")
+
+  // Identify each client's connId reliably by sending an identify tag from each client
+  cli1.sendText(net, rng, "id:alice")
+  cli2.sendText(net, rng, "id:bob")
+  cli3.sendText(net, rng, "id:carol")
+
+  var idAlice = 0u64
+  var idBob = 0u64
+  var idCarol = 0u64
+  for (tick in 0u64 until 50u64) {
+    val evs = hub.poll(net, 20u64)
+    for (i in 0u64 until evs.len) {
+      val ev = evs[i].share()
+      when (ev) {
+        is WsEvent.Message -> {
+          val m = ev.msg.share()
+          when (m) {
+            is WsMessage.Text -> {
+              if (m.text == "id:alice") { idAlice = ev.connId }
+              else if (m.text == "id:bob") { idBob = ev.connId }
+              else if (m.text == "id:carol") { idCarol = ev.connId }
+            }
+            else -> {}
+          }
+        }
+        else -> {}
+      }
+    }
+    if (idAlice != 0u64 && idBob != 0u64 && idCarol != 0u64) { break }
+  }
+  if (idAlice == 0u64 || idBob == 0u64 || idCarol == 0u64) {
+    cli1.close(net); cli2.close(net); cli3.close(net); hub.shutdown(net)
+    return fail(out, "did not receive identify messages from all 3 clients")
+  }
+  pass(out, "WsHub received concurrent Text frames from all 3 clients")
+
+  // 4. Join rooms: lobby={alice,bob,carol}, raid-1={alice,bob}
+  hub.joinRoom(idAlice, "lobby")
+  hub.joinRoom(idBob, "lobby")
+  hub.joinRoom(idCarol, "lobby")
+  hub.joinRoom(idAlice, "raid-1")
+  hub.joinRoom(idBob, "raid-1")
+  if (hub.roomPeerCount("lobby") != 3u64 || hub.roomPeerCount("raid-1") != 2u64) {
+    cli1.close(net); cli2.close(net); cli3.close(net); hub.shutdown(net)
+    return fail(out, "unexpected room counts after joinRoom")
+  }
+
+  // 5. Alice sends a chat message -> Hub broadcasts to "raid-1" excluding Alice!
+  cli1.sendText(net, rng, "boss spawned!")
+  var relayed = false
+  for (tick in 0u64 until 50u64) {
+    val evs = hub.poll(net, 20u64)
+    for (i in 0u64 until evs.len) {
+      val ev = evs[i].share()
+      when (ev) {
+        is WsEvent.Message -> {
+          if (ev.connId == idAlice) {
+            val sent = hub.broadcastRoom(net, "raid-1", ev.msg, idAlice)
+            if (sent == 1u64) { relayed = true }
+          }
+        }
+        else -> {}
+      }
+    }
+    if (relayed) { break }
+  }
+  if (!relayed) {
+    cli1.close(net); cli2.close(net); cli3.close(net); hub.shutdown(net)
+    return fail(out, "failed relaying room broadcast from Alice to raid-1")
+  }
+
+  // Bob must receive "boss spawned!"
+  val bobRecv = cli2.recvMessage(net, rng)
+  val bobGot = when (bobRecv) {
+    is Ok -> bobRecv.value.share()
+    is Err -> { cli1.close(net); cli2.close(net); cli3.close(net); hub.shutdown(net); return fail(out, "bob recv: ${bobRecv.error}") }
+  }
+  if (bobGot != WsMessage.Text("boss spawned!")) {
+    cli1.close(net); cli2.close(net); cli3.close(net); hub.shutdown(net)
+    return fail(out, "bob received wrong message for raid-1 broadcast")
+  }
+  pass(out, "WsHub.broadcastRoom delivered to raid-1 excluding sender (Alice -> Bob)")
+
+  // 6. Carol sends Ping (verify auto-Pong) + Hub sends broadcastAll binary event to all 3 clients
+  cli3.sendPing(net, rng, b"hb-carol")
+  for (tick in 0u64 until 10u64) {
+    hub.poll(net, 10u64)
+  }
+  val carolPongRes = cli3.recvMessage(net, rng)
+  val carolPong = when (carolPongRes) {
+    is Ok -> carolPongRes.value.share()
+    is Err -> { cli1.close(net); cli2.close(net); cli3.close(net); hub.shutdown(net); return fail(out, "carol pong recv: ${carolPongRes.error}") }
+  }
+  if (carolPong != WsMessage.Pong(b"hb-carol")) {
+    cli1.close(net); cli2.close(net); cli3.close(net); hub.shutdown(net)
+    return fail(out, "expected auto-Pong('hb-carol') for Carol")
+  }
+
+  val bAllCount = hub.broadcastAll(net, WsMessage.Binary(b"\xde\xad\xbe\xef"))
+  if (bAllCount != 3u64) {
+    cli1.close(net); cli2.close(net); cli3.close(net); hub.shutdown(net)
+    return fail(out, "broadcastAll expected 3 recipients, got $bAllCount")
+  }
+  val r1 = cli1.recvMessage(net, rng)
+  val r2 = cli2.recvMessage(net, rng)
+  val r3 = cli3.recvMessage(net, rng)
+  val allGotBin = (when (r1) { is Ok -> r1.value == WsMessage.Binary(b"\xde\xad\xbe\xef"); is Err -> false }) &&
+    (when (r2) { is Ok -> r2.value == WsMessage.Binary(b"\xde\xad\xbe\xef"); is Err -> false }) &&
+    (when (r3) { is Ok -> r3.value == WsMessage.Binary(b"\xde\xad\xbe\xef"); is Err -> false })
+  if (!allGotBin) {
+    cli1.close(net); cli2.close(net); cli3.close(net); hub.shutdown(net)
+    return fail(out, "not all 3 clients received broadcastAll binary message")
+  }
+  pass(out, "WsHub auto-Pong + broadcastAll binary message verified across all 3 clients")
+
+  // 7. Bob leaves raid-1; Alice sends Close(1000, "gg") -> hub cleans up Alice & raid-1 becomes empty
+  hub.leaveRoom(idBob, "raid-1")
+  if (hub.roomPeerCount("raid-1") != 1u64) {
+    cli1.close(net); cli2.close(net); cli3.close(net); hub.shutdown(net)
+    return fail(out, "expected raid-1 count 1 after Bob left")
+  }
+
+  cli1.sendClose(net, rng, CLOSE_NORMAL, "gg")
+  var aliceDisc = false
+  for (tick in 0u64 until 50u64) {
+    val evs = hub.poll(net, 20u64)
+    for (i in 0u64 until evs.len) {
+      val ev = evs[i].share()
+      when (ev) {
+        is WsEvent.Disconnected -> {
+          if (ev.connId == idAlice && ev.code == CLOSE_NORMAL && ev.reason == "gg") {
+            aliceDisc = true
+          }
+        }
+        else -> {}
+      }
+    }
+    if (aliceDisc) { break }
+  }
+  val peerCnt = hub.peerCount()
+  val lobbyCnt = hub.roomPeerCount("lobby")
+  val raidCnt = hub.roomPeerCount("raid-1")
+  if (!aliceDisc || peerCnt != 2u64 || lobbyCnt != 2u64 || raidCnt != 0u64) {
+    cli1.close(net); cli2.close(net); cli3.close(net); hub.shutdown(net)
+    return fail(out, "Alice disconnect/cleanup mismatch (peers=$peerCnt, lobby=$lobbyCnt, raid=$raidCnt)")
+  }
+  val aliceCloseEcho = cli1.recvMessage(net, rng)
+  val echoOk = when (aliceCloseEcho) {
+    is Ok -> aliceCloseEcho.value == WsMessage.Close(CLOSE_NORMAL, "")
+    is Err -> false
+  }
+  if (!echoOk) {
+    cli1.close(net); cli2.close(net); cli3.close(net); hub.shutdown(net)
+    return fail(out, "Alice did not receive echoed Close(1000) from WsHub")
+  }
+  cli1.close(net)
+
+  // Disconnect Bob and Carol cleanly
+  cli2.sendClose(net, rng, CLOSE_NORMAL, "bye-bob")
+  cli3.sendClose(net, rng, CLOSE_NORMAL, "bye-carol")
+  for (tick in 0u64 until 50u64) {
+    hub.poll(net, 20u64)
+    if (hub.peerCount() == 0u64) { break }
+  }
+  cli2.close(net)
+  cli3.close(net)
+  if (hub.peerCount() != 0u64 || hub.roomPeerCount("lobby") != 0u64) {
+    hub.shutdown(net)
+    return fail(out, "expected 0 peers after all clients disconnected, got ${hub.peerCount()}")
+  }
+  hub.shutdown(net)
+  pass(out, "Graceful RFC 6455 Close handshake + automatic room/peer cleanup for all 3 clients")
+
+  out.write(b"ALL MULTI-CLIENT WSHUB LOOPBACK TESTS PASSED!\n")
+  0u64
+}
+
+fun main(io: Io): U64 {
+  var net = io.net
+  var rng = io.rng
+  var out = io.out
+  runMultiClientHubSuite(net, rng, out)
+}

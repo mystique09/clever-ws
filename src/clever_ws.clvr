@@ -2,9 +2,12 @@ package clever_ws
 
 // Pure CleverLang RFC 6455 WebSocket client and server library (0 unsafe, 0 extern).
 // All modules in `src/` belong to the root `clever_ws` package:
-// - sha1.clvr:      RFC 3174 SHA-1 and RFC 6455 Sec-WebSocket-Accept derivation
-// - frame.clvr:     RFC 6455 binary framing, XOR masking, streaming decoder, fragment assembler
-// - handshake.clvr: ws:// and wss:// URL parser, HTTP/1.1 Upgrade client & server codecs
-// - transport.clvr: WsStream over plain TCP, TLS 1.3 (wss:// via tls13), and accepted sockets
-// - conn.clvr:      High-level WsConn, WsClient (wsConnect/wsConnectUrl), and WsServer (wsListen/wsAccept)
-// - laws.clvr:      Property-based and RFC 3174 / RFC 6455 specification test laws
+// - sha1.clvr:       RFC 3174 SHA-1 and RFC 6455 Sec-WebSocket-Accept derivation
+// - frame.clvr:      RFC 6455 binary framing, XOR masking, streaming decoder, fragment assembler
+// - handshake.clvr:  ws:// and wss:// URL parser, HTTP/1.1 Upgrade client & server codecs
+// - transport.clvr:  WsStream over plain TCP, TLS 1.3 (wss:// via tls13), and accepted sockets
+// - conn.clvr:       High-level WsConn, WsClient (wsConnect/wsConnectUrl), and WsServer (wsListen/wsAccept)
+// - hub.clvr:        Non-blocking multi-client WsHub over Net.poller with rooms & broadcast + sans-I/O peer engine
+// - async_conn.clvr: M:N suspend async WebSocket client/server API over std.async
+// - builder.clvr:    Fluent WsClientBuilder (`wsClient`) and WsServerBuilder (`wsServer`)
+// - laws.clvr:       Property-based and RFC 3174 / RFC 6455 / WsHub / builder specification test laws

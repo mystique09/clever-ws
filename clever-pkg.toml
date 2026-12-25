@@ -1,6 +1,6 @@
 [registry]
 name = "@mystique09/clever-ws"
-version = "0.1.0"
-description = "Pure CleverLang RFC 6455 WebSocket client and server library (ws:// and wss:// over TLS 1.3)"
+version = "0.2.0"
+description = "Pure CleverLang RFC 6455 WebSocket client, concurrent multi-client WsHub server with rooms, suspend async API, and fluent builders (ws:// and wss:// over TLS 1.3)"
 license = "MIT"
 repository = "https://github.com/mystique09/clever-ws"

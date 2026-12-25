@@ -421,3 +421,249 @@ law handshake_client_rejects_bad_accept(): {
   val r = parseAndValidateServerResponse(raw, "dGhlIHNhbXBsZSBub25jZQ==")
   when (r) { is Err -> true; is Ok -> false }
 }
+
+// ---- Fluent Builders (WsClientBuilder & WsServerBuilder) laws -----------------------------
+
+law builder_client_fluent_config(): {
+  val b = wsClient("wss://chat.example.com/ws")
+    .header("Authorization", "Bearer tok123")
+    .header("X-App", "mmo")
+    .subprotocol("game.v1")
+    .subprotocol("chat.v1")
+    .maxPayload(1048576u64)
+    .timeoutMs(7500u64)
+    .autoPong(false)
+    .caAnchor(b"\x30\x82\x01\x00")
+    .nowSecs(1750000000u64)
+  val cfg = b.buildConfig()
+  b.targetUrl == "wss://chat.example.com/ws" &&
+    cfg.extraHeaders.len == 2u64 &&
+    cfg.extraHeaders[0u64] == WsHeader("Authorization", "Bearer tok123") &&
+    cfg.extraHeaders[1u64] == WsHeader("X-App", "mmo") &&
+    cfg.protocols.len == 2u64 &&
+    cfg.protocols[0u64] == "game.v1" &&
+    cfg.protocols[1u64] == "chat.v1" &&
+    cfg.maxFrameLen == 1048576u64 &&
+    cfg.maxMessageLen == 1048576u64 &&
+    cfg.connectTimeoutMs == 7500u64 &&
+    cfg.ioTimeoutMs == 7500u64 &&
+    !cfg.autoPong &&
+    cfg.caAnchors.len == 1u64 &&
+    cfg.caAnchors[0u64] == b"\x30\x82\x01\x00" &&
+    cfg.nowSecs == 1750000000u64
+}
+
+law builder_server_fluent_config(): {
+  val b = wsServer()
+    .bindAddr("0.0.0.0")
+    .port(9090u64)
+    .subprotocol("realtime.v2")
+    .header("X-Server", "clever-ws")
+    .maxPayload(2097152u64)
+    .timeoutMs(12000u64)
+    .autoPong(true)
+    .maxConnections(8192u64)
+  val cfg = b.buildConfig()
+  b.addr == "0.0.0.0" &&
+    b.listenPort == 9090u64 &&
+    b.maxConns == 8192u64 &&
+    cfg.protocols.len == 1u64 &&
+    cfg.protocols[0u64] == "realtime.v2" &&
+    cfg.extraHeaders.len == 1u64 &&
+    cfg.extraHeaders[0u64] == WsHeader("X-Server", "clever-ws") &&
+    cfg.maxFrameLen == 2097152u64 &&
+    cfg.maxMessageLen == 2097152u64 &&
+    cfg.ioTimeoutMs == 12000u64 &&
+    cfg.autoPong
+}
+
+// ---- WsHub sans-I/O peer state machine, partial feeding, rooms & broadcast laws -----------
+
+private fun makeTestUpgradeBytes(path: &String, key: &String): Bytes {
+  val url = WsUrl(false, "127.0.0.1", 8080u64, path.share())
+  var protos = Buf<String>()
+  protos.push("game.v1")
+  encodeClientHandshake(url, key, protos, Buf<WsHeader>())
+}
+
+private fun hubPartialByteFeedAndAutoPongOk(): Bool {
+  var protos = Buf<String>()
+  protos.push("game.v1")
+  val cfg = defaultWsConfig().withProtocols(protos).withAutoPong(true)
+  var peer = wsNewPeer(1u64, 0u64, cfg.maxMessageLen)
+  var events = Buf<WsEvent>()
+
+  val key = "dGhlIHNhbXBsZSBub25jZQ=="
+  val req = makeTestUpgradeBytes("/arena?id=9", key)
+
+  // Feed the HTTP Upgrade request 3 bytes at a time to stress partial buffering.
+  var off = 0u64
+  while (off < req.len) decreases (req.len - off) {
+    val take = if (req.len - off > 3u64) { 3u64 } else { req.len - off }
+    wsPeerFeedBytes(peer, req.sub(off, take), cfg, events)
+    off = off + take
+  }
+
+  if (peer.state != WsPeerState.Open || peer.protocol != "game.v1") { return false }
+  if (events.len != 1u64 || events[0u64] != WsEvent.Connected(1u64, "/arena?id=9")) { return false }
+
+  // Server must have queued a valid 101 Switching Protocols response.
+  val hsTx = wsPeerTakeTx(peer)
+  val parsedResp = parseAndValidateServerResponse(hsTx, key)
+  val hsRespOk = when (parsedResp) {
+    is Ok -> {
+      val v = parsedResp.value.share()
+      v != null && v.statusCode == 101u64 && v.protocol == "game.v1"
+    }
+    is Err -> false
+  }
+  if (!hsRespOk) { return false }
+
+  // Feed a fragmented masked Text message with an interleaved Ping, 1 byte at a time!
+  val mask: Array<U8, 4> = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+  var streamWire = Bytes()
+  streamWire.append(encodeMaskedFrame(false, OP_TEXT, mask, b"hello "))
+  streamWire.append(encodeMaskedFrame(true, OP_PING, mask, b"ping42"))
+  streamWire.append(encodeMaskedFrame(true, OP_CONT, mask, b"world!"))
+
+  var msgEvents = Buf<WsEvent>()
+  for (i in 0u64 until streamWire.len) {
+    wsPeerFeedBytes(peer, streamWire.sub(i, 1u64), cfg, msgEvents)
+  }
+
+  // Must emit only the reassembled Text message (Ping handled via auto-Pong).
+  if (msgEvents.len != 1u64) { return false }
+  if (msgEvents[0u64] != WsEvent.Message(1u64, WsMessage.Text("hello world!"))) { return false }
+
+  // Auto-Pong frame must be queued in txBuf.
+  val pongWire = wsPeerTakeTx(peer)
+  val pongDec = tryDecodeFrame(pongWire, 0u64, cfg.maxFrameLen)
+  val pongOk = when (pongDec) {
+    is WsFrameDecodeResult.Frame ->
+      pongDec.frame.fin &&
+        !pongDec.frame.masked &&
+        pongDec.frame.opcode == OP_PONG &&
+        pongDec.frame.payload == b"ping42"
+    else -> false
+  }
+  if (!pongOk) { return false }
+
+  // Feed client Close frame -> server queues Close echo and transitions Closing -> Closed once drained.
+  val closeWire = encodeMaskedFrame(true, OP_CLOSE, mask, encodeClosePayload(CLOSE_NORMAL, "bye"))
+  var closeEvents = Buf<WsEvent>()
+  wsPeerFeedBytes(peer, closeWire, cfg, closeEvents)
+  if (peer.state != WsPeerState.Closing) { return false }
+  val echoTx = wsPeerTakeTx(peer)
+  val echoDec = tryDecodeFrame(echoTx, 0u64, cfg.maxFrameLen)
+  val echoOk = when (echoDec) {
+    is WsFrameDecodeResult.Frame -> echoDec.frame.opcode == OP_CLOSE && !echoDec.frame.masked
+    else -> false
+  }
+  if (!echoOk) { return false }
+
+  wsPeerFinalizeIfDone(peer, closeEvents)
+  peer.state == WsPeerState.Closed &&
+    closeEvents.len == 1u64 &&
+    closeEvents[0u64] == WsEvent.Disconnected(1u64, CLOSE_NORMAL, "bye")
+}
+
+law hub_sans_io_partial_handshake_fragment_autopong_close():
+  hubPartialByteFeedAndAutoPongOk()
+
+private fun hubRoomsAndBroadcastRoutingOk(): Bool {
+  val cfg = defaultWsConfig()
+  var hub = wsHubSansIo(3u64, cfg)
+
+  val c1 = hub.addSansIoPeer()
+  val c2 = hub.addSansIoPeer()
+  val c3 = hub.addSansIoPeer()
+  // 4th peer must be rejected by maxConnections = 3
+  val c4 = hub.addSansIoPeer()
+  if (c1 == 0u64 || c2 == 0u64 || c3 == 0u64 || c4 != 0u64) { return false }
+  if (hub.peerCount() != 3u64 || hub.openPeerCount() != 0u64) { return false }
+
+  val key = "dGhlIHNhbXBsZSBub25jZQ=="
+  val req = makeTestUpgradeBytes("/room", key)
+  var sinkEvents = Buf<WsEvent>()
+  val ev1 = hub.feedSansIoPeer(c1, req)
+  val ev2 = hub.feedSansIoPeer(c2, req)
+  val ev3 = hub.feedSansIoPeer(c3, req)
+  if (ev1.len != 1u64 || ev2.len != 1u64 || ev3.len != 1u64) { return false }
+  // Drain 101 handshake responses
+  hub.takeSansIoTx(c1, sinkEvents)
+  hub.takeSansIoTx(c2, sinkEvents)
+  hub.takeSansIoTx(c3, sinkEvents)
+  if (hub.openPeerCount() != 3u64) { return false }
+
+  // Join rooms (with idempotent duplicate join check)
+  if (!hub.joinRoom(c1, "lobby") || !hub.joinRoom(c1, "lobby")) { return false }
+  if (!hub.joinRoom(c2, "lobby") || !hub.joinRoom(c3, "lobby")) { return false }
+  if (!hub.joinRoom(c1, "alpha") || !hub.joinRoom(c2, "alpha")) { return false }
+  if (hub.roomPeerCount("lobby") != 3u64 || hub.roomPeerCount("alpha") != 2u64) { return false }
+
+  // Broadcast to "alpha" excluding c1 -> only c2 should receive the frame!
+  val sentAlpha = hub.broadcastRoomQueued("alpha", WsMessage.Text("alpha-only"), c1)
+  if (sentAlpha != 1u64) { return false }
+  val tx1a = hub.takeSansIoTx(c1, sinkEvents)
+  val tx2a = hub.takeSansIoTx(c2, sinkEvents)
+  val tx3a = hub.takeSansIoTx(c3, sinkEvents)
+  if (tx1a.len != 0u64 || tx3a.len != 0u64 || tx2a.len == 0u64) { return false }
+  val dec2a = tryDecodeFrame(tx2a, 0u64, cfg.maxFrameLen)
+  val ok2a = when (dec2a) {
+    is WsFrameDecodeResult.Frame ->
+      dec2a.frame.opcode == OP_TEXT && !dec2a.frame.masked && dec2a.frame.payload == b"alpha-only"
+    else -> false
+  }
+  if (!ok2a) { return false }
+
+  // Broadcast to all -> c1, c2, c3 all receive the binary frame
+  val sentAll = hub.broadcastAllQueued(WsMessage.Binary(b"\xca\xfe"))
+  if (sentAll != 3u64) { return false }
+  val tx1b = hub.takeSansIoTx(c1, sinkEvents)
+  val tx2b = hub.takeSansIoTx(c2, sinkEvents)
+  val tx3b = hub.takeSansIoTx(c3, sinkEvents)
+  if (tx1b != tx2b || tx2b != tx3b || tx1b.len == 0u64) { return false }
+
+  // Leave room explicitly
+  if (!hub.leaveRoom(c2, "alpha") || hub.leaveRoom(c2, "alpha")) { return false }
+  if (hub.roomPeerCount("alpha") != 1u64) { return false }
+
+  // Disconnect c1 via Close frame -> auto-removed from both "lobby" and "alpha"
+  val mask: Array<U8, 4> = [9u8, 8u8, 7u8, 6u8]
+  hub.feedSansIoPeer(c1, encodeMaskedFrame(true, OP_CLOSE, mask, encodeClosePayload(CLOSE_NORMAL, "leaving")))
+  var discEv = Buf<WsEvent>()
+  hub.takeSansIoTx(c1, discEv)
+  if (discEv.len != 1u64 || discEv[0u64] != WsEvent.Disconnected(c1, CLOSE_NORMAL, "leaving")) {
+    return false
+  }
+
+  hub.peerCount() == 2u64 &&
+    hub.roomPeerCount("lobby") == 2u64 &&
+    hub.roomPeerCount("alpha") == 0u64
+}
+
+law hub_sans_io_rooms_broadcast_and_cleanup():
+  hubRoomsAndBroadcastRoutingOk()
+
+law hub_sans_io_rejects_unmasked_client_frame(): {
+  val cfg = defaultWsConfig()
+  var peer = wsNewPeer(7u64, 0u64, cfg.maxMessageLen)
+  var evs = Buf<WsEvent>()
+  wsPeerFeedBytes(peer, makeTestUpgradeBytes("/ws", "dGhlIHNhbXBsZSBub25jZQ=="), cfg, evs)
+  wsPeerTakeTx(peer)
+
+  var errEvs = Buf<WsEvent>()
+  wsPeerFeedBytes(peer, encodeUnmaskedFrame(true, OP_TEXT, b"illegal"), cfg, errEvs)
+  val closeTx = wsPeerTakeTx(peer)
+  wsPeerFinalizeIfDone(peer, errEvs)
+
+  val hasErr = if (errEvs.len >= 1u64) {
+    val e0 = errEvs[0u64].share()
+    when (e0) { is WsEvent.Error -> true; else -> false }
+  } else { false }
+  val hasDisc = if (errEvs.len == 2u64) {
+    val e1 = errEvs[1u64].share()
+    when (e1) { is WsEvent.Disconnected -> e1.code == CLOSE_PROTOCOL_ERROR; else -> false }
+  } else { false }
+  hasErr && hasDisc && closeTx.len > 0u64 && peer.state == WsPeerState.Closed
+}

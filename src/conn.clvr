@@ -230,7 +230,7 @@ fun wsConnectUrl(net: &mut Net, rng: &mut Rng, urlStr: &String): Result<WsConn, 
 
 // ---- Server listener & handshake ----------------------------------------------------------
 
-private fun selectSubprotocol(clientProtos: &Buf<String>, serverProtos: &Buf<String>): String {
+fun selectSubprotocol(clientProtos: &Buf<String>, serverProtos: &Buf<String>): String {
   for (i in 0u64 until clientProtos.len) {
     val cp = clientProtos[i].share()
     for (j in 0u64 until serverProtos.len) {
@@ -350,7 +350,7 @@ fun WsServer.close(&mut this, net: &mut Net) {
 
 fun WsConn.isOpen(&this): Bool = this.stream.isOpen()
 
-private fun genMaskKey(rng: &mut Rng): Array<U8, 4> {
+fun genMaskKey(rng: &mut Rng): Array<U8, 4> {
   var b = Bytes.zeros(4u64)
   rng.fill(b)
   var k: Array<U8, 4> = [0u8; 4]

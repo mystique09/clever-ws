@@ -1,0 +1,1174 @@
+package clever_ws
+
+import std.collections.{HashMap, hashMapOf}
+
+// Concurrent non-blocking multi-client WebSocket server (`WsHub`) built on
+// `Net.poller()`, `setNonBlock`, `acceptNonBlock`, `watch`, and `wait`, with
+// per-connection incremental handshake/frame state machines, non-blocking outbound
+// write queues (`txBuf`), rooms, and broadcast routing.
+//
+// Also exposes pure-state sans-I/O step functions (`wsPeerFeedBytes`, `wsPeerTakeTx`,
+// `wsPeerOnEof`, `wsPeerFinalizeIfDone`, and `wsHubSansIo`) so every protocol and
+// routing invariant is deterministically testable without sockets.
+//
+// Zero `unsafe`, zero `extern`.
+
+private const HUB_RX_CHUNK: U64 = 16384u64
+private const HUB_COMPACT_THRESHOLD: U64 = 32768u64
+private const HUB_MAX_EVENTS_PER_WAIT: U64 = 256u64
+private const HUB_MAX_READS_PER_PEER_TICK: U64 = 16u64
+private const HUB_MAX_ACCEPTS_PER_TICK: U64 = 256u64
+private const HUB_DEFAULT_MAX_CONNS: U64 = 4096u64
+
+// Poll interest flags matching CleverLang's `Net.watch` / `Net.wait` ABI:
+private const HUB_WATCH_NONE: U64 = 0u64
+private const HUB_WATCH_READ: U64 = 1u64
+private const HUB_WATCH_READ_WRITE: U64 = 3u64
+
+@derive(Eq, Show)
+enum WsPeerState {
+  Handshaking,
+  Open,
+  Closing,
+  Closed
+}
+
+@derive(Eq)
+enum WsEvent {
+  Connected(val connId: U64, val path: String),
+  Message(val connId: U64, val msg: WsMessage),
+  Disconnected(val connId: U64, val code: U16, val reason: String),
+  Error(val connId: U64, val reason: String)
+}
+
+data WsPeer(
+  val connId: U64,
+  val handle: U64,
+  val state: WsPeerState,
+  val path: String,
+  val protocol: String,
+  val rxBuf: Bytes,
+  val rxPos: U64,
+  val txBuf: Bytes,
+  val txPos: U64,
+  val asmActive: Bool,
+  val asmOpcode: U8,
+  val asmAcc: Bytes,
+  val asmMaxMsgLen: U64,
+  val closeCode: U16,
+  val closeReason: String,
+  val closeSent: Bool,
+  val closeReceived: Bool,
+  val hadError: Bool,
+  val disconnectEmitted: Bool,
+  val watchInterest: U64
+)
+
+// Create a fresh peer state machine in the `Handshaking` state.
+fun wsNewPeer(connId: U64, handle: U64, maxMessageLen: U64): WsPeer =
+  WsPeer(
+    connId,
+    handle,
+    WsPeerState.Handshaking,
+    "",
+    "",
+    Bytes(),
+    0u64,
+    Bytes(),
+    0u64,
+    false,
+    0u8,
+    Bytes(),
+    maxMessageLen,
+    CLOSE_NORMAL,
+    "",
+    false,
+    false,
+    false,
+    false,
+    HUB_WATCH_READ
+  )
+
+// Encode a `WsMessage` as an unmasked server->client RFC 6455 wire frame.
+fun encodeServerMessageFrame(msg: &WsMessage): Bytes =
+  when (msg) {
+    is WsMessage.Text -> encodeUnmaskedFrame(true, OP_TEXT, msg.text.utf8)
+    is WsMessage.Binary -> encodeUnmaskedFrame(true, OP_BINARY, msg.bytes)
+    is WsMessage.Ping -> encodeUnmaskedFrame(true, OP_PING, msg.bytes)
+    is WsMessage.Pong -> encodeUnmaskedFrame(true, OP_PONG, msg.bytes)
+    is WsMessage.Close -> encodeUnmaskedFrame(true, OP_CLOSE, encodeClosePayload(msg.code, msg.reason))
+  }
+
+// ---- Pure-state sans-I/O peer operations --------------------------------------------------
+
+fun wsPeerHasPendingTx(peer: &WsPeer): Bool = peer.txPos < peer.txBuf.len
+
+fun wsPeerPendingTxLen(peer: &WsPeer): U64 =
+  if (peer.txPos < peer.txBuf.len) { peer.txBuf.len - peer.txPos } else { 0u64 }
+
+// Append outbound wire bytes to `peer.txBuf`, compacting consumed prefix when needed.
+fun wsPeerQueueTx(peer: &mut WsPeer, bytes: &Bytes) {
+  if (bytes.len == 0u64) { return }
+  var tx = peer.txBuf.share()
+  var pos = peer.txPos
+  peer = peer.copy(txBuf = Bytes())
+  if (pos > 0u64 && pos >= tx.len) {
+    tx = Bytes()
+    pos = 0u64
+  } else if (pos >= HUB_COMPACT_THRESHOLD) {
+    tx = tx.sub(pos, tx.len - pos).toBuf()
+    pos = 0u64
+  }
+  tx.append(bytes)
+  peer = peer.copy(txBuf = tx, txPos = pos)
+}
+
+// Advance `peer.txPos` after writing `sent` bytes to the socket.
+fun wsPeerAdvanceTx(peer: &mut WsPeer, sent: U64) {
+  if (sent == 0u64) { return }
+  val nextPos = peer.txPos + sent
+  if (nextPos >= peer.txBuf.len) {
+    peer = peer.copy(txBuf = Bytes(), txPos = 0u64)
+  } else if (nextPos >= HUB_COMPACT_THRESHOLD) {
+    val rem = peer.txBuf.sub(nextPos, peer.txBuf.len - nextPos).toBuf()
+    peer = peer.copy(txBuf = rem, txPos = 0u64)
+  } else {
+    peer = peer.copy(txPos = nextPos)
+  }
+}
+
+// Extract and clear all queued outbound wire bytes from `peer` (sans-I/O helper).
+fun wsPeerTakeTx(peer: &mut WsPeer): Bytes {
+  if (peer.txPos >= peer.txBuf.len) { return Bytes() }
+  val out = peer.txBuf.sub(peer.txPos, peer.txBuf.len - peer.txPos).toBuf()
+  peer = peer.copy(txBuf = Bytes(), txPos = 0u64)
+  out
+}
+
+private fun wsPeerAppendRx(peer: &mut WsPeer, incoming: &Bytes) {
+  if (incoming.len == 0u64) { return }
+  var rx = peer.rxBuf.share()
+  var pos = peer.rxPos
+  peer = peer.copy(rxBuf = Bytes())
+  if (pos > 0u64 && pos >= rx.len) {
+    rx = Bytes()
+    pos = 0u64
+  } else if (pos >= HUB_COMPACT_THRESHOLD) {
+    rx = rx.sub(pos, rx.len - pos).toBuf()
+    pos = 0u64
+  }
+  rx.append(incoming)
+  peer = peer.copy(rxBuf = rx, rxPos = pos)
+}
+
+private fun wsPeerConsumeRx(peer: &mut WsPeer, count: U64) {
+  val nextPos = peer.rxPos + count
+  if (nextPos >= peer.rxBuf.len) {
+    peer = peer.copy(rxBuf = Bytes(), rxPos = 0u64)
+  } else if (nextPos >= HUB_COMPACT_THRESHOLD) {
+    val rem = peer.rxBuf.sub(nextPos, peer.rxBuf.len - nextPos).toBuf()
+    peer = peer.copy(rxBuf = rem, rxPos = 0u64)
+  } else {
+    peer = peer.copy(rxPos = nextPos)
+  }
+}
+
+private fun wsPeerUnreadRx(peer: &WsPeer): Bytes {
+  if (peer.rxPos >= peer.rxBuf.len) { return Bytes() }
+  peer.rxBuf.sub(peer.rxPos, peer.rxBuf.len - peer.rxPos).toBuf()
+}
+
+private fun wsPeerQueueCloseFrame(peer: &mut WsPeer, code: U16, reason: &String) {
+  if (peer.closeSent) { return }
+  val wire = encodeUnmaskedFrame(true, OP_CLOSE, encodeClosePayload(code, reason))
+  wsPeerQueueTx(peer, wire)
+  peer = peer.copy(closeSent = true)
+}
+
+private fun wsPeerEmitDisconnectOnce(peer: &mut WsPeer, events: &mut Buf<WsEvent>) {
+  if (peer.disconnectEmitted) { return }
+  val code = peer.closeCode
+  val reason = peer.closeReason.share()
+  val connId = peer.connId
+  peer = peer.copy(state = WsPeerState.Closed, disconnectEmitted = true)
+  events.push(WsEvent.Disconnected(connId, code, reason))
+}
+
+// Pure-state sans-I/O step: feed incoming TCP bytes into a peer's incremental
+// HTTP/1.1 Upgrade & RFC 6455 frame state machine.
+// - Appends emitted `WsEvent`s to `events`
+// - Queues any server response bytes (101 Switching Protocols, 400 Bad Request,
+//   auto-Pong replies, Close echoes) into `peer.txBuf`.
+fun wsPeerFeedBytes(
+  peer: &mut WsPeer,
+  incoming: &Bytes,
+  cfg: &WsConfig,
+  events: &mut Buf<WsEvent>
+) {
+  if (peer.state == WsPeerState.Closed) { return }
+  wsPeerAppendRx(peer, incoming)
+
+  for (step in 0u64 until 1024u64) {
+    if (peer.state == WsPeerState.Closed) { break }
+
+    if (peer.state == WsPeerState.Handshaking) {
+      val unread = wsPeerUnreadRx(peer)
+      val parsed = parseClientUpgradeRequest(unread)
+      when (parsed) {
+        is Err -> {
+          val reason = parsed.error.share()
+          val badResp = encodeHttpBadRequest(reason)
+          wsPeerQueueTx(peer, badResp)
+          val connId = peer.connId
+          peer = peer.copy(
+            state = WsPeerState.Closing,
+            closeCode = CLOSE_PROTOCOL_ERROR,
+            closeReason = reason.share(),
+            closeSent = true,
+            hadError = true
+          )
+          events.push(WsEvent.Error(connId, reason))
+          break
+        }
+        is Ok -> {
+          val req = parsed.value.share()
+          if (req == null) { break }
+          val selectedProto = selectSubprotocol(req.protocols, cfg.protocols)
+          val resp = encodeServerHandshakeResponse(req.key, selectedProto, cfg.extraHeaders)
+          wsPeerQueueTx(peer, resp)
+          wsPeerConsumeRx(peer, req.consumedLen)
+          val reqPath = req.path.share()
+          val connId = peer.connId
+          peer = peer.copy(
+            state = WsPeerState.Open,
+            path = reqPath.share(),
+            protocol = selectedProto
+          )
+          events.push(WsEvent.Connected(connId, reqPath))
+          // Continue loop in case the client pipelined a frame right after Upgrade headers.
+        }
+      }
+    } else {
+      val dec = tryDecodeFrame(peer.rxBuf, peer.rxPos, cfg.maxFrameLen)
+      when (dec) {
+        is WsFrameDecodeResult.Incomplete -> break
+        is WsFrameDecodeResult.ProtocolError -> {
+          val reason = dec.reason.share()
+          val code = dec.closeCode
+          val connId = peer.connId
+          wsPeerQueueCloseFrame(peer, code, reason)
+          peer = peer.copy(
+            state = WsPeerState.Closing,
+            closeCode = code,
+            closeReason = reason.share(),
+            hadError = true
+          )
+          events.push(WsEvent.Error(connId, reason))
+          break
+        }
+        is WsFrameDecodeResult.Frame -> {
+          val consumed = dec.nextPos - peer.rxPos
+          val frame = dec.frame.share()
+          wsPeerConsumeRx(peer, consumed)
+
+          // RFC 6455 §5.1: client->server frames MUST be masked.
+          if (!frame.masked) {
+            val reason = "protocol error: client sent unmasked frame"
+            val connId = peer.connId
+            wsPeerQueueCloseFrame(peer, CLOSE_PROTOCOL_ERROR, reason)
+            peer = peer.copy(
+              state = WsPeerState.Closing,
+              closeCode = CLOSE_PROTOCOL_ERROR,
+              closeReason = reason.share(),
+              hadError = true
+            )
+            events.push(WsEvent.Error(connId, reason))
+            break
+          }
+
+          var asm = WsFragmentAssembler(peer.asmActive, peer.asmOpcode, peer.asmAcc.share(), peer.asmMaxMsgLen)
+          peer = peer.copy(asmAcc = Bytes())
+          val fed = asm.feed(frame)
+          peer = peer.copy(
+            asmActive = asm.active,
+            asmOpcode = asm.initialOpcode,
+            asmAcc = asm.acc.share(),
+            asmMaxMsgLen = asm.maxMessageLen
+          )
+
+          when (fed) {
+            is Err -> {
+              val reason = fed.error.share()
+              val connId = peer.connId
+              wsPeerQueueCloseFrame(peer, CLOSE_PROTOCOL_ERROR, reason)
+              peer = peer.copy(
+                state = WsPeerState.Closing,
+                closeCode = CLOSE_PROTOCOL_ERROR,
+                closeReason = reason.share(),
+                hadError = true
+              )
+              events.push(WsEvent.Error(connId, reason))
+              break
+            }
+            is Ok -> {
+              val maybeMsg = fed.value.share()
+              if (maybeMsg != null) {
+                val msg: WsMessage = maybeMsg
+                when (msg) {
+                  is WsMessage.Ping -> {
+                    if (cfg.autoPong) {
+                      val pongWire = encodeUnmaskedFrame(true, OP_PONG, msg.bytes)
+                      wsPeerQueueTx(peer, pongWire)
+                    } else {
+                      events.push(WsEvent.Message(peer.connId, msg))
+                    }
+                  }
+                  is WsMessage.Close -> {
+                    val code = msg.code
+                    val reason = msg.reason.share()
+                    val echoCode = if (code == CLOSE_NO_STATUS) { CLOSE_NORMAL } else { code }
+                    wsPeerQueueCloseFrame(peer, echoCode, "")
+                    peer = peer.copy(
+                      state = WsPeerState.Closing,
+                      closeCode = code,
+                      closeReason = reason,
+                      closeReceived = true
+                    )
+                    break
+                  }
+                  else -> {
+                    events.push(WsEvent.Message(peer.connId, msg))
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Finalize a closing peer once its outbound queue (`txBuf`) has finished flushing.
+fun wsPeerFinalizeIfDone(peer: &mut WsPeer, events: &mut Buf<WsEvent>) {
+  if (peer.state != WsPeerState.Closing) { return }
+  if (wsPeerHasPendingTx(peer)) { return }
+  if (peer.closeReceived || peer.hadError) {
+    wsPeerEmitDisconnectOnce(peer, events)
+  }
+}
+
+// Handle TCP EOF or fatal socket error on a peer.
+fun wsPeerOnEof(peer: &mut WsPeer, events: &mut Buf<WsEvent>) {
+  if (peer.state == WsPeerState.Closed) { return }
+  if (!peer.closeReceived && !peer.closeSent && !peer.hadError) {
+    peer = peer.copy(closeCode = CLOSE_ABNORMAL, closeReason = "connection closed by peer")
+  }
+  wsPeerEmitDisconnectOnce(peer, events)
+}
+
+// ---- Multi-client WsHub -------------------------------------------------------------------
+
+data WsHub(
+  val listener: U64,
+  val boundPort: U64,
+  val poller: U64,
+  val maxConnections: U64,
+  val nextConnId: U64,
+  val cfg: WsConfig,
+  val peers: Buf<WsPeer>,
+  val connToIdx: HashMap<U64, U64>,
+  val handleToIdx: HashMap<U64, U64>,
+  val rooms: HashMap<String, Buf<U64>>,
+  val peerRooms: HashMap<U64, Buf<String>>
+)
+
+// Create an in-memory sans-I/O `WsHub` (no OS sockets or poller) for deterministic testing.
+fun wsHubSansIo(maxConnections: U64, cfg: &WsConfig): WsHub =
+  WsHub(
+    0u64,
+    0u64,
+    0u64,
+    if (maxConnections == 0u64) { HUB_DEFAULT_MAX_CONNS } else { maxConnections },
+    1u64,
+    cfg.clone(),
+    Buf<WsPeer>(),
+    hashMapOf<U64, U64>(),
+    hashMapOf<U64, U64>(),
+    hashMapOf<String, Buf<U64>>(),
+    hashMapOf<U64, Buf<String>>()
+  )
+
+// Bind a concurrent non-blocking `WsHub` on `addr:port` with a `Net.poller()`.
+fun wsHubListenOn(
+  net: &mut Net,
+  addr: &String,
+  port: U64,
+  maxConnections: U64,
+  cfg: &WsConfig
+): Result<WsHub, String> {
+  val l = net.listenOn(addr.utf8, port)
+  if (l == 0u64) {
+    return Err("failed to listen on ${addr}:$port")
+  }
+  if (net.setNonBlock(l) == fsFail) {
+    net.close(l)
+    return Err("failed to set listener non-blocking on ${addr}:$port")
+  }
+  val p = net.poller()
+  if (p == 0u64) {
+    net.close(l)
+    return Err("failed to create Net poller")
+  }
+  if (net.watch(p, l, HUB_WATCH_READ) == fsFail) {
+    net.close(p)
+    net.close(l)
+    return Err("failed to watch listener on Net poller")
+  }
+  val actualPort = net.port(l)
+  val boundPort = if (actualPort != 0u64) { actualPort } else { port }
+  val maxC = if (maxConnections == 0u64) { HUB_DEFAULT_MAX_CONNS } else { maxConnections }
+  Ok(WsHub(
+    l,
+    boundPort,
+    p,
+    maxC,
+    1u64,
+    cfg.clone(),
+    Buf<WsPeer>(),
+    hashMapOf<U64, U64>(),
+    hashMapOf<U64, U64>(),
+    hashMapOf<String, Buf<U64>>(),
+    hashMapOf<U64, Buf<String>>()
+  ))
+}
+
+// Bind a `WsHub` on `127.0.0.1:port` with custom config and max connection cap.
+fun wsHubListenWith(
+  net: &mut Net,
+  port: U64,
+  maxConnections: U64,
+  cfg: &WsConfig
+): Result<WsHub, String> =
+  wsHubListenOn(net, "127.0.0.1", port, maxConnections, cfg)
+
+// Bind a `WsHub` on `127.0.0.1:port` with default config (4096 max connections).
+fun wsHubListen(net: &mut Net, port: U64): Result<WsHub, String> {
+  val cfg = defaultWsConfig()
+  wsHubListenWith(net, port, HUB_DEFAULT_MAX_CONNS, cfg)
+}
+
+// ---- Introspection ------------------------------------------------------------------------
+
+fun WsHub.port(&this): U64 = this.boundPort
+
+fun WsHub.peerCount(&this): U64 = this.peers.len
+
+fun WsHub.openPeerCount(&this): U64 {
+  var count = 0u64
+  for (i in 0u64 until this.peers.len) {
+    if (this.peers[i].state == WsPeerState.Open) {
+      count = count + 1u64
+    }
+  }
+  count
+}
+
+fun WsHub.roomPeerCount(&this, room: &String): U64 {
+  val members = this.rooms.get(room)
+  if (members == null) { return 0u64 }
+  members.len
+}
+
+// ---- Internal WsHub state mutation helpers ------------------------------------------------
+
+private fun hubWithPeers(hub: &WsHub, peers: Buf<WsPeer>): WsHub =
+  WsHub(
+    hub.listener,
+    hub.boundPort,
+    hub.poller,
+    hub.maxConnections,
+    hub.nextConnId,
+    hub.cfg.clone(),
+    peers,
+    hub.connToIdx.share(),
+    hub.handleToIdx.share(),
+    hub.rooms.share(),
+    hub.peerRooms.share()
+  )
+
+private fun hubWithPeerTables(
+  hub: &WsHub,
+  nextConnId: U64,
+  peers: Buf<WsPeer>,
+  cMap: HashMap<U64, U64>,
+  hMap: HashMap<U64, U64>
+): WsHub =
+  WsHub(
+    hub.listener,
+    hub.boundPort,
+    hub.poller,
+    hub.maxConnections,
+    nextConnId,
+    hub.cfg.clone(),
+    peers,
+    cMap,
+    hMap,
+    hub.rooms.share(),
+    hub.peerRooms.share()
+  )
+
+private fun hubWithRooms(
+  hub: &WsHub,
+  rooms: HashMap<String, Buf<U64>>,
+  peerRooms: HashMap<U64, Buf<String>>
+): WsHub =
+  WsHub(
+    hub.listener,
+    hub.boundPort,
+    hub.poller,
+    hub.maxConnections,
+    hub.nextConnId,
+    hub.cfg.clone(),
+    hub.peers.share(),
+    hub.connToIdx.share(),
+    hub.handleToIdx.share(),
+    rooms,
+    peerRooms
+  )
+
+private fun bufContainsU64(b: &Buf<U64>, needle: U64): Bool {
+  for (i in 0u64 until b.len) {
+    if (b[i] == needle) { return true }
+  }
+  false
+}
+
+private fun bufContainsString(b: &Buf<String>, needle: &String): Bool {
+  for (i in 0u64 until b.len) {
+    if (b[i] == needle) { return true }
+  }
+  false
+}
+
+private fun bufRemoveU64(b: &Buf<U64>, needle: U64): Buf<U64> {
+  var out = Buf<U64>.withCapacity(b.len)
+  for (i in 0u64 until b.len) {
+    if (b[i] != needle) { out.push(b[i]) }
+  }
+  out
+}
+
+private fun bufRemoveString(b: &Buf<String>, needle: &String): Buf<String> {
+  var out = Buf<String>.withCapacity(b.len)
+  for (i in 0u64 until b.len) {
+    if (b[i] != needle) { out.push(b[i].share()) }
+  }
+  out
+}
+
+private fun hubInsertPeer(hub: &mut WsHub, handle: U64): U64 {
+  val connId = hub.nextConnId
+  val idx = hub.peers.len
+  val peer = wsNewPeer(connId, handle, hub.cfg.maxMessageLen)
+
+  var peers = hub.peers.share()
+  var cMap = hub.connToIdx.share()
+  var hMap = hub.handleToIdx.share()
+  hub = hubWithPeerTables(
+    hub,
+    connId + 1u64,
+    Buf<WsPeer>(),
+    hashMapOf<U64, U64>(),
+    hashMapOf<U64, U64>()
+  )
+  peers.push(peer)
+  cMap.set(connId, idx)
+  if (handle != 0u64) {
+    hMap.set(handle, idx)
+  }
+  hub = hubWithPeerTables(hub, connId + 1u64, peers, cMap, hMap)
+  connId
+}
+
+private fun hubRemovePeerFromAllRooms(hub: &mut WsHub, connId: U64) {
+  var rooms = hub.rooms.share()
+  var pRooms = hub.peerRooms.share()
+  hub = hubWithRooms(hub, hashMapOf<String, Buf<U64>>(), hashMapOf<U64, Buf<String>>())
+  val joined = pRooms.remove(connId)
+  if (joined != null) {
+    for (i in 0u64 until joined.len) {
+      val rName = joined[i].share()
+      val existing = rooms.get(rName)
+      if (existing != null) {
+        val nextMembers = bufRemoveU64(existing, connId)
+        if (nextMembers.len == 0u64) {
+          rooms.remove(rName)
+        } else {
+          rooms.set(rName, nextMembers)
+        }
+      }
+    }
+  }
+  hub = hubWithRooms(hub, rooms, pRooms)
+}
+
+private fun hubRemovePeerByConnId(hub: &mut WsHub, connId: U64) {
+  val idxOpt = hub.connToIdx.get(connId)
+  if (idxOpt == null) { return }
+  val idx = idxOpt
+  hubRemovePeerFromAllRooms(hub, connId)
+
+  val nextId = hub.nextConnId
+  var peers = hub.peers.share()
+  var cMap = hub.connToIdx.share()
+  var hMap = hub.handleToIdx.share()
+  hub = hubWithPeerTables(
+    hub,
+    nextId,
+    Buf<WsPeer>(),
+    hashMapOf<U64, U64>(),
+    hashMapOf<U64, U64>()
+  )
+
+  val victimHandle = peers[idx].handle
+  cMap.remove(connId)
+  if (victimHandle != 0u64) {
+    hMap.remove(victimHandle)
+  }
+
+  val lastIdx = peers.len - 1u64
+  if (idx != lastIdx) {
+    val moved = peers[lastIdx].share()
+    val movedConnId = moved.connId
+    val movedHandle = moved.handle
+    peers[idx] = moved
+    cMap.set(movedConnId, idx)
+    if (movedHandle != 0u64) {
+      hMap.set(movedHandle, idx)
+    }
+  }
+  peers.pop()
+
+  hub = hubWithPeerTables(hub, nextId, peers, cMap, hMap)
+}
+
+private fun hubUpdateWatch(hub: &WsHub, net: &mut Net, peer: &mut WsPeer) {
+  if (hub.poller == 0u64 || peer.handle == 0u64 || peer.state == WsPeerState.Closed) { return }
+  val want = if (wsPeerHasPendingTx(peer)) { HUB_WATCH_READ_WRITE } else { HUB_WATCH_READ }
+  if (want != peer.watchInterest) {
+    net.watch(hub.poller, peer.handle, want)
+    peer = peer.copy(watchInterest = want)
+  }
+}
+
+// Attempt to flush queued outbound bytes on `peer` non-blockingly.
+// Returns `false` if a fatal socket error occurred.
+private fun hubFlushPeerTx(peer: &mut WsPeer, net: &mut Net): Bool {
+  if (peer.handle == 0u64) { return true }
+  for (step in 0u64 until 32u64) {
+    if (!wsPeerHasPendingTx(peer)) { return true }
+    val rem = peer.txBuf.len - peer.txPos
+    val n = net.send(peer.handle, peer.txBuf.sub(peer.txPos, rem))
+    if (n == netAgain) { return true }
+    if (n == 0u64 || n == fsFail || n > rem) { return false }
+    wsPeerAdvanceTx(peer, n)
+  }
+  true
+}
+
+private fun hubQueueAndFlush(
+  hub: &mut WsHub,
+  net: &mut Net,
+  connId: U64,
+  wire: &Bytes
+): Result<Bool, String> {
+  val idxOpt = hub.connToIdx.get(connId)
+  if (idxOpt == null) { return Err("unknown connId $connId") }
+  val idx = idxOpt
+
+  var peers = hub.peers.share()
+  hub = hubWithPeers(hub, Buf<WsPeer>())
+  var peer = peers[idx].share()
+  if (peer.state != WsPeerState.Open) {
+    hub = hubWithPeers(hub, peers)
+    return Err("peer $connId is not open")
+  }
+
+  wsPeerQueueTx(peer, wire)
+  val ok = hubFlushPeerTx(peer, net)
+  if (!ok) {
+    peer = peer.copy(
+      state = WsPeerState.Closing,
+      closeCode = CLOSE_ABNORMAL,
+      closeReason = "socket send failed",
+      hadError = true,
+      txBuf = Bytes(),
+      txPos = 0u64
+    )
+    peers[idx] = peer
+    hub = hubWithPeers(hub, peers)
+    return Err("socket send failed for peer $connId")
+  }
+  hubUpdateWatch(hub, net, peer)
+  peers[idx] = peer
+  hub = hubWithPeers(hub, peers)
+  Ok(true)
+}
+
+// ---- Public Sending, Closing, Rooms & Broadcast -------------------------------------------
+
+fun WsHub.sendText(&mut this, net: &mut Net, connId: U64, text: &String): Result<Bool, String> {
+  val wire = encodeUnmaskedFrame(true, OP_TEXT, text.utf8)
+  hubQueueAndFlush(this, net, connId, wire)
+}
+
+fun WsHub.sendBinary(&mut this, net: &mut Net, connId: U64, payload: &Bytes): Result<Bool, String> {
+  val wire = encodeUnmaskedFrame(true, OP_BINARY, payload)
+  hubQueueAndFlush(this, net, connId, wire)
+}
+
+fun WsHub.sendMessage(&mut this, net: &mut Net, connId: U64, msg: &WsMessage): Result<Bool, String> {
+  val wire = encodeServerMessageFrame(msg)
+  hubQueueAndFlush(this, net, connId, wire)
+}
+
+// Initiate an RFC 6455 Close handshake with `connId`.
+fun WsHub.closePeer(
+  &mut this,
+  net: &mut Net,
+  connId: U64,
+  code: U16,
+  reason: &String
+): Result<Bool, String> {
+  val idxOpt = this.connToIdx.get(connId)
+  if (idxOpt == null) { return Err("unknown connId $connId") }
+  val idx = idxOpt
+
+  var peers = this.peers.share()
+  this = hubWithPeers(this, Buf<WsPeer>())
+  var peer = peers[idx].share()
+  if (peer.state == WsPeerState.Closed) {
+    this = hubWithPeers(this, peers)
+    return Ok(true)
+  }
+
+  wsPeerQueueCloseFrame(peer, code, reason)
+  peer = peer.copy(
+    state = WsPeerState.Closing,
+    closeCode = code,
+    closeReason = reason.share()
+  )
+  hubFlushPeerTx(peer, net)
+  hubUpdateWatch(this, net, peer)
+  peers[idx] = peer
+  this = hubWithPeers(this, peers)
+  Ok(true)
+}
+
+// Add `connId` to `room` (idempotent). Returns `false` if `connId` is not a known peer.
+fun WsHub.joinRoom(&mut this, connId: U64, room: &String): Bool {
+  if (!this.connToIdx.contains(connId)) { return false }
+
+  var rooms = this.rooms.share()
+  var pRooms = this.peerRooms.share()
+  this = hubWithRooms(this, hashMapOf<String, Buf<U64>>(), hashMapOf<U64, Buf<String>>())
+
+  val existing = rooms.get(room)
+  var members = if (existing != null) { existing.share() } else { Buf<U64>() }
+  if (!bufContainsU64(members, connId)) {
+    members.push(connId)
+    rooms.set(room.share(), members)
+  }
+
+  val existingPeerRooms = pRooms.get(connId)
+  var joined = if (existingPeerRooms != null) { existingPeerRooms.share() } else { Buf<String>() }
+  if (!bufContainsString(joined, room)) {
+    joined.push(room.share())
+    pRooms.set(connId, joined)
+  }
+
+  this = hubWithRooms(this, rooms, pRooms)
+  true
+}
+
+// Remove `connId` from `room`. Returns `true` if the peer was a member of `room`.
+fun WsHub.leaveRoom(&mut this, connId: U64, room: &String): Bool {
+  var rooms = this.rooms.share()
+  var pRooms = this.peerRooms.share()
+  this = hubWithRooms(this, hashMapOf<String, Buf<U64>>(), hashMapOf<U64, Buf<String>>())
+
+  var removed = false
+  val existing = rooms.get(room)
+  if (existing != null && bufContainsU64(existing, connId)) {
+    removed = true
+    val nextMembers = bufRemoveU64(existing, connId)
+    if (nextMembers.len == 0u64) {
+      rooms.remove(room)
+    } else {
+      rooms.set(room.share(), nextMembers)
+    }
+  }
+
+  val existingPeerRooms = pRooms.get(connId)
+  if (existingPeerRooms != null && bufContainsString(existingPeerRooms, room)) {
+    val nextJoined = bufRemoveString(existingPeerRooms, room)
+    if (nextJoined.len == 0u64) {
+      pRooms.remove(connId)
+    } else {
+      pRooms.set(connId, nextJoined)
+    }
+  }
+
+  this = hubWithRooms(this, rooms, pRooms)
+  removed
+}
+
+// Broadcast `msg` to all currently open peers, encoding the wire frame once.
+// Returns the number of open peers queued/sent to.
+fun WsHub.broadcastAll(&mut this, net: &mut Net, msg: &WsMessage): U64 {
+  val wire = encodeServerMessageFrame(msg)
+  var sentCount = 0u64
+  var peers = this.peers.share()
+  this = hubWithPeers(this, Buf<WsPeer>())
+
+  for (i in 0u64 until peers.len) {
+    var peer = peers[i].share()
+    if (peer.state == WsPeerState.Open) {
+      wsPeerQueueTx(peer, wire)
+      val ok = hubFlushPeerTx(peer, net)
+      if (!ok) {
+        peer = peer.copy(
+          state = WsPeerState.Closing,
+          closeCode = CLOSE_ABNORMAL,
+          closeReason = "socket send failed",
+          hadError = true,
+          txBuf = Bytes(),
+          txPos = 0u64
+        )
+      } else {
+        hubUpdateWatch(this, net, peer)
+        sentCount = sentCount + 1u64
+      }
+      peers[i] = peer
+    }
+  }
+
+  this = hubWithPeers(this, peers)
+  sentCount
+}
+
+// Broadcast `msg` to every open peer in `room`, skipping `excludeConnId` (pass 0 to include all).
+// Encodes the wire frame once. Returns the number of peers queued/sent to.
+fun WsHub.broadcastRoom(
+  &mut this,
+  net: &mut Net,
+  room: &String,
+  msg: &WsMessage,
+  excludeConnId: U64
+): U64 {
+  val membersOpt = this.rooms.get(room)
+  if (membersOpt == null) { return 0u64 }
+  val members = membersOpt.share()
+  val wire = encodeServerMessageFrame(msg)
+  var sentCount = 0u64
+
+  for (i in 0u64 until members.len) {
+    val cid = members[i]
+    if (cid != excludeConnId) {
+      val r = hubQueueAndFlush(this, net, cid, wire)
+      when (r) {
+        is Ok -> { sentCount = sentCount + 1u64 }
+        is Err -> {}
+      }
+    }
+  }
+  sentCount
+}
+
+// ---- Non-blocking Poller Event Loop -------------------------------------------------------
+
+private fun hubAcceptPending(hub: &mut WsHub, net: &mut Net) {
+  if (hub.listener == 0u64) { return }
+  for (step in 0u64 until HUB_MAX_ACCEPTS_PER_TICK) {
+    val c = net.acceptNonBlock(hub.listener)
+    if (c == netAgain || c == 0u64 || c == fsFail) { break }
+    if (hub.peers.len >= hub.maxConnections) {
+      net.close(c)
+    } else {
+      net.setNoDelay(c, 1u64)
+      if (net.setNonBlock(c) == fsFail) {
+        net.close(c)
+      } else if (net.watch(hub.poller, c, HUB_WATCH_READ) == fsFail) {
+        net.close(c)
+      } else {
+        hubInsertPeer(hub, c)
+      }
+    }
+  }
+}
+
+private fun hubCleanupClosed(hub: &mut WsHub, net: &mut Net, events: &mut Buf<WsEvent>) {
+  var toRemove = Buf<U64>()
+  var toCloseHandles = Buf<U64>()
+
+  var peers = hub.peers.share()
+  hub = hubWithPeers(hub, Buf<WsPeer>())
+  for (i in 0u64 until peers.len) {
+    var peer = peers[i].share()
+    wsPeerFinalizeIfDone(peer, events)
+    if (peer.state == WsPeerState.Closed) {
+      toRemove.push(peer.connId)
+      if (peer.handle != 0u64) {
+        toCloseHandles.push(peer.handle)
+      }
+    }
+    peers[i] = peer
+  }
+  hub = hubWithPeers(hub, peers)
+
+  for (i in 0u64 until toCloseHandles.len) {
+    val h = toCloseHandles[i]
+    if (hub.poller != 0u64) {
+      net.watch(hub.poller, h, HUB_WATCH_NONE)
+    }
+    net.close(h)
+  }
+  for (i in 0u64 until toRemove.len) {
+    hubRemovePeerByConnId(hub, toRemove[i])
+  }
+}
+
+// Poll the hub once (waiting up to `timeoutMs` milliseconds for socket readiness):
+// - Accepts new incoming TCP clients non-blockingly
+// - Advances HTTP/1.1 Upgrade handshakes incrementally
+// - Reads & reassembles RFC 6455 frames (auto-replying Pong to Ping when `autoPong = true`)
+// - Flushes queued outbound writes non-blockingly
+// - Cleans up closed/errored peers and removes them from all rooms
+fun WsHub.poll(&mut this, net: &mut Net, timeoutMs: U64): Buf<WsEvent> {
+  var events = Buf<WsEvent>()
+  if (this.poller == 0u64) { return events }
+
+  var evBuf = Bytes.zeros(HUB_MAX_EVENTS_PER_WAIT * 16u64)
+  val readyCount = net.wait(this.poller, evBuf, timeoutMs)
+  if (readyCount == fsFail) {
+    hubCleanupClosed(this, net, events)
+    return events
+  }
+
+  var rxTmp = Bytes.zeros(HUB_RX_CHUNK)
+  val maxEv = if (readyCount > HUB_MAX_EVENTS_PER_WAIT) { HUB_MAX_EVENTS_PER_WAIT } else { readyCount }
+
+  for (i in 0u64 until maxEv) {
+    val h = evBuf.loadLe64(i * 16u64)
+    val flags = evBuf.loadLe64(i * 16u64 + 8u64)
+
+    if (h == this.listener) {
+      hubAcceptPending(this, net)
+    } else {
+      val idxOpt = this.handleToIdx.get(h)
+      if (idxOpt != null) {
+        val idx = idxOpt
+        val cfg = this.cfg.clone()
+        var peers = this.peers.share()
+        this = hubWithPeers(this, Buf<WsPeer>())
+        var peer = peers[idx].share()
+
+        // 1. Flush queued writes if socket is writable
+        if ((flags & 2u64) != 0u64 && peer.state != WsPeerState.Closed) {
+          if (!hubFlushPeerTx(peer, net)) {
+            if (!peer.hadError && !peer.closeReceived) {
+              events.push(WsEvent.Error(peer.connId, "socket write failed"))
+            }
+            peer = peer.copy(hadError = true, txBuf = Bytes(), txPos = 0u64)
+            wsPeerOnEof(peer, events)
+          }
+        }
+
+        // 2. Drain available incoming bytes if readable or HUP
+        if (((flags & 1u64) != 0u64 || (flags & 4u64) != 0u64) && peer.state != WsPeerState.Closed) {
+          for (rStep in 0u64 until HUB_MAX_READS_PER_PEER_TICK) {
+            if (peer.state == WsPeerState.Closed) { break }
+            val n = net.recv(h, rxTmp)
+            if (n == netAgain) { break }
+            if (n == 0u64) {
+              wsPeerOnEof(peer, events)
+              break
+            }
+            if (n == fsFail || n > rxTmp.len) {
+              if (!peer.hadError && !peer.closeReceived) {
+                events.push(WsEvent.Error(peer.connId, "socket recv failed"))
+              }
+              peer = peer.copy(hadError = true)
+              wsPeerOnEof(peer, events)
+              break
+            }
+            wsPeerFeedBytes(peer, rxTmp.sub(0u64, n), cfg, events)
+          }
+        }
+
+        // 3. Handle poll error flag
+        if ((flags & 8u64) != 0u64 && peer.state != WsPeerState.Closed) {
+          if (!peer.hadError && !peer.closeReceived) {
+            events.push(WsEvent.Error(peer.connId, "socket poll error"))
+          }
+          peer = peer.copy(hadError = true)
+          wsPeerOnEof(peer, events)
+        }
+
+        // 4. Immediately flush any response bytes generated by handshake / auto-Pong / Close echo
+        if (peer.state != WsPeerState.Closed && wsPeerHasPendingTx(peer)) {
+          if (!hubFlushPeerTx(peer, net)) {
+            peer = peer.copy(hadError = true, txBuf = Bytes(), txPos = 0u64)
+            wsPeerOnEof(peer, events)
+          }
+        }
+
+        // 5. Finalize closing peers whose txBuf is drained, or update poll watch interest
+        wsPeerFinalizeIfDone(peer, events)
+        if (peer.state != WsPeerState.Closed) {
+          hubUpdateWatch(this, net, peer)
+        }
+
+        peers[idx] = peer
+        this = hubWithPeers(this, peers)
+      }
+    }
+  }
+
+  hubCleanupClosed(this, net, events)
+  events
+}
+
+// Gracefully shut down the hub: best-effort Close(1001) to open peers, close all sockets & poller.
+fun WsHub.shutdown(&mut this, net: &mut Net) {
+  val closeWire = encodeUnmaskedFrame(true, OP_CLOSE, encodeClosePayload(CLOSE_GOING_AWAY, "server shutting down"))
+  for (i in 0u64 until this.peers.len) {
+    val p = this.peers[i].share()
+    if (p.handle != 0u64) {
+      if (p.state == WsPeerState.Open && !p.closeSent) {
+        net.send(p.handle, closeWire)
+      }
+      if (this.poller != 0u64) {
+        net.watch(this.poller, p.handle, HUB_WATCH_NONE)
+      }
+      net.close(p.handle)
+    }
+  }
+  if (this.listener != 0u64) {
+    if (this.poller != 0u64) {
+      net.watch(this.poller, this.listener, HUB_WATCH_NONE)
+    }
+    net.close(this.listener)
+  }
+  if (this.poller != 0u64) {
+    net.close(this.poller)
+  }
+  this = WsHub(
+    0u64,
+    this.boundPort,
+    0u64,
+    this.maxConnections,
+    this.nextConnId,
+    this.cfg.clone(),
+    Buf<WsPeer>(),
+    hashMapOf<U64, U64>(),
+    hashMapOf<U64, U64>(),
+    hashMapOf<String, Buf<U64>>(),
+    hashMapOf<U64, Buf<String>>()
+  )
+}
+
+// ---- Sans-I/O WsHub drivers (for deterministic unit/property tests without sockets) -------
+
+// Register a synthetic peer in a sans-I/O hub, returning its `connId` (0 if at maxConnections).
+fun WsHub.addSansIoPeer(&mut this): U64 {
+  if (this.peers.len >= this.maxConnections) { return 0u64 }
+  hubInsertPeer(this, 0u64)
+}
+
+// Feed raw client bytes into a sans-I/O hub peer and return emitted events.
+fun WsHub.feedSansIoPeer(&mut this, connId: U64, incoming: &Bytes): Buf<WsEvent> {
+  var events = Buf<WsEvent>()
+  val idxOpt = this.connToIdx.get(connId)
+  if (idxOpt == null) { return events }
+  val idx = idxOpt
+  val cfg = this.cfg.clone()
+  var peers = this.peers.share()
+  this = hubWithPeers(this, Buf<WsPeer>())
+  var peer = peers[idx].share()
+  wsPeerFeedBytes(peer, incoming, cfg, events)
+  peers[idx] = peer
+  this = hubWithPeers(this, peers)
+  events
+}
+
+// Drain queued outbound bytes for `connId` (and finalize + clean up if the peer was Closing).
+fun WsHub.takeSansIoTx(&mut this, connId: U64, events: &mut Buf<WsEvent>): Bytes {
+  val idxOpt = this.connToIdx.get(connId)
+  if (idxOpt == null) { return Bytes() }
+  val idx = idxOpt
+  var peers = this.peers.share()
+  this = hubWithPeers(this, Buf<WsPeer>())
+  var peer = peers[idx].share()
+  val out = wsPeerTakeTx(peer)
+  wsPeerFinalizeIfDone(peer, events)
+  val closedNow = peer.state == WsPeerState.Closed
+  peers[idx] = peer
+  this = hubWithPeers(this, peers)
+  if (closedNow) {
+    hubRemovePeerByConnId(this, connId)
+  }
+  out
+}
+
+// Queue a broadcast to all open peers in sans-I/O mode (without calling `Net.send`).
+fun WsHub.broadcastAllQueued(&mut this, msg: &WsMessage): U64 {
+  val wire = encodeServerMessageFrame(msg)
+  var count = 0u64
+  var peers = this.peers.share()
+  this = hubWithPeers(this, Buf<WsPeer>())
+  for (i in 0u64 until peers.len) {
+    var peer = peers[i].share()
+    if (peer.state == WsPeerState.Open) {
+      wsPeerQueueTx(peer, wire)
+      peers[i] = peer
+      count = count + 1u64
+    }
+  }
+  this = hubWithPeers(this, peers)
+  count
+}
+
+// Queue a room broadcast in sans-I/O mode, excluding `excludeConnId` (0 = include all).
+fun WsHub.broadcastRoomQueued(
+  &mut this,
+  room: &String,
+  msg: &WsMessage,
+  excludeConnId: U64
+): U64 {
+  val membersOpt = this.rooms.get(room)
+  if (membersOpt == null) { return 0u64 }
+  val members = membersOpt.share()
+  val wire = encodeServerMessageFrame(msg)
+  var count = 0u64
+
+  var peers = this.peers.share()
+  this = hubWithPeers(this, Buf<WsPeer>())
+  for (i in 0u64 until members.len) {
+    val cid = members[i]
+    if (cid != excludeConnId) {
+      val idxOpt = this.connToIdx.get(cid)
+      if (idxOpt != null) {
+        var peer = peers[idxOpt].share()
+        if (peer.state == WsPeerState.Open) {
+          wsPeerQueueTx(peer, wire)
+          peers[idxOpt] = peer
+          count = count + 1u64
+        }
+      }
+    }
+  }
+  this = hubWithPeers(this, peers)
+  count
+}
