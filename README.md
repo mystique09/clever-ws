@@ -1,4 +1,4 @@
-# clever-ws
+# clever-ws (`v0.2.1`)
 
 > [!WARNING]
 > **Experimental — Not Production-Ready.** This library targets CleverLang `0.4` (beta) and implements a custom pure-CleverLang RFC 6455 WebSocket client/server over a pure-CleverLang TLS 1.3 stack that has not undergone a formal security audit. CleverLang's native `Net` runtime is currently POSIX-only (Linux/macOS), and APIs may change before `1.0`. Use for experimentation, learning, and prototyping rather than production workloads.
@@ -6,11 +6,12 @@
 Pure CleverLang RFC 6455 WebSocket **client & multi-client server** library (`ws://` over plain TCP and `wss://` over pure-CleverLang TLS 1.3 via `tls13`).
 
 - **Zero `unsafe`**, **zero `extern`** in `src/*.clvr`
-- **Concurrent Multi-Client `WsHub` Server**: non-blocking `Net.poller()` event loop with incremental per-peer HTTP/1.1 Upgrade & RFC 6455 frame state machines, per-peer outbound write queues (`txBuf`), **rooms** (`joinRoom`/`leaveRoom`), and zero-reencode **broadcast** (`broadcastAll`/`broadcastRoom`)
+- **Concurrent Multi-Client `WsHub` Server**: non-blocking `Net.poller()` event loop with incremental per-peer HTTP/1.1 Upgrade & RFC 6455 frame state machines, per-peer outbound write queues (`txBuf`) with a 512 KiB slow-consumer backpressure ceiling (`HUB_SLOW_CONSUMER_MAX_TX_BYTES`, inspectable via `peerPendingTxBytes` / `hubPeerPendingTxBytes`), **rooms** (`joinRoom`/`leaveRoom`), and zero-reencode **broadcast** (`broadcastAll`/`broadcastRoom`)
 - **M:N `suspend` Async API**: `wsConnectAsync`, `wsAcceptAsync`, `sendTextAsync`, `sendBinaryAsync`, `recvMessageAsync`, and non-poisoning `recvFrameAsyncTimeout` / `recvMessageAsyncTimeout` built on CleverLang's native `std.async`
 - **Non-Poisoning Timeout Reads**: `recvFrameTimeout` / `recvMessageTimeout` (sync) and `recvFrameAsyncTimeout` / `recvMessageAsyncTimeout` (async) return `Ok(null)` on timeout without poisoning `WsStream` (plain TCP or TLS 1.3) or losing partial frame/fragment state—ideal for long-lived `wss://` clients with periodic heartbeats
 - **Fluent Builders**: `wsClient(url)` (with `.caAnchor(...)`, `.caAnchors(...)`, `.nowSecs(...)`) and `wsServer()` for clean, declarative configuration
 - **Full RFC 6455 + RFC 3174 compliance**: SHA-1 `Sec-WebSocket-Accept`, 7/16/64-bit payload lengths, XOR masking, fragmented message reassembly with interleaved Ping/Pong/Close, auto-Pong, and TLS 1.3 (`wss://`)
+- **Specification Laws**: 41 custom property-based & deterministic laws (`155` total with prelude/std: `149` ok, `0` failed via `clever test src/laws.clvr --n 100`)
 
 ## Quickstart
 
@@ -230,6 +231,11 @@ clever check examples/hub_multi_client_test.clvr
 clever test src/laws.clvr --n 100
 ```
 
+### Windows / Linux Notes
+
+- **Linux / macOS**: `clever c examples/loopback_test.clvr --exe -o loopback_test` links directly against CleverLang's bundled POSIX `Net` runtime.
+- **Windows**: Set `$env:CLEVER_CACHE = "$HOME\.clever"` when calling `clever`. `clever check`, `clever test`, and `clever c --caps=host` run natively on Windows; for live sockets, either cross-compile for Linux (`clever c <file> --exe --platform linux-x86_64 -o prog`) or link `--caps=host` C output against a Winsock2 host harness.
+
 ## Module Layout
 
 | File | Responsibility |
@@ -240,9 +246,13 @@ clever test src/laws.clvr --n 100
 | `src/handshake.clvr` | `parseWsUrl`, client & server HTTP/1.1 Upgrade codecs and validators |
 | `src/transport.clvr` | `WsStream` over plain TCP, TLS 1.3 (`wss://`), and accepted server sockets |
 | `src/conn.clvr` | `WsConfig`, `WsConn`, `WsServer`, `wsConnect`/`wsConnectUrl`, `wsListen`/`wsAccept`, `recvFrameTimeout`/`recvMessageTimeout` |
-| `src/hub.clvr` | Concurrent non-blocking `WsHub` over `Net.poller()`, rooms & broadcast, sans-I/O peer state machine |
+| `src/hub.clvr` | Concurrent non-blocking `WsHub` over `Net.poller()`, rooms, broadcast, 512 KiB slow-consumer backpressure (`peerPendingTxBytes`), and sans-I/O peer state machine |
 | `src/async_conn.clvr` | `suspend` async API (`wsConnectAsync`, `wsAcceptAsync`, `sendTextAsync`, `sendBinaryAsync`, `recvMessageAsync`, `recvFrameAsyncTimeout`, `recvMessageAsyncTimeout`) |
 | `src/builder.clvr` | Fluent `WsClientBuilder` (`wsClient`, `caAnchor`, `caAnchors`, `nowSecs`) and `WsServerBuilder` (`wsServer`) |
-| `src/laws.clvr` | Property-based and deterministic RFC 3174 / RFC 6455 / `WsHub` / builder laws |
+| `src/laws.clvr` | 41 custom property-based & deterministic RFC 3174 / RFC 6455 / `WsHub` / builder laws |
 | `examples/loopback_test.clvr` | End-to-end TCP loopback client <-> server test suite |
 | `examples/hub_multi_client_test.clvr` | 3-client concurrent `WsHub` rooms/broadcast/auto-Pong/close TCP loopback test |
+
+## License
+
+Licensed under the [MIT License](LICENSE).
