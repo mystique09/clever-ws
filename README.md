@@ -1,5 +1,8 @@
 # clever-ws
 
+> [!WARNING]
+> **Experimental — Not Production-Ready.** This library targets CleverLang `0.4` (beta) and implements a custom pure-CleverLang RFC 6455 WebSocket client/server over a pure-CleverLang TLS 1.3 stack that has not undergone a formal security audit. CleverLang's native `Net` runtime is currently POSIX-only (Linux/macOS), and APIs may change before `1.0`. Use for experimentation, learning, and prototyping rather than production workloads.
+
 Pure CleverLang RFC 6455 WebSocket **client & multi-client server** library (`ws://` over plain TCP and `wss://` over pure-CleverLang TLS 1.3 via `tls13`).
 
 - **Zero `unsafe`**, **zero `extern`** in `src/*.clvr`
