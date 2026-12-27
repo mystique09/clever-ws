@@ -19,6 +19,7 @@ private const HUB_MAX_EVENTS_PER_WAIT: U64 = 256u64
 private const HUB_MAX_READS_PER_PEER_TICK: U64 = 16u64
 private const HUB_MAX_ACCEPTS_PER_TICK: U64 = 256u64
 private const HUB_DEFAULT_MAX_CONNS: U64 = 4096u64
+const HUB_SLOW_CONSUMER_MAX_TX_BYTES: U64 = 524288u64
 
 // Poll interest flags matching CleverLang's `Net.watch` / `Net.wait` ABI:
 private const HUB_WATCH_NONE: U64 = 0u64
@@ -480,6 +481,17 @@ fun WsHub.roomPeerCount(&this, room: &String): U64 {
   members.len
 }
 
+fun hubPeerPendingTxBytes(hub: &WsHub, connId: U64): U64 {
+  val idxOpt = hub.connToIdx.get(connId)
+  if (idxOpt == null) { return 0u64 }
+  val idx = idxOpt
+  if (idx >= hub.peers.len) { return 0u64 }
+  wsPeerPendingTxLen(hub.peers[idx])
+}
+
+fun WsHub.peerPendingTxBytes(&this, connId: U64): U64 =
+  hubPeerPendingTxBytes(this, connId)
+
 // ---- Internal WsHub state mutation helpers ------------------------------------------------
 
 private fun hubWithPeers(hub: &WsHub, peers: Buf<WsPeer>): WsHub =
@@ -695,6 +707,45 @@ private fun hubQueueAndFlush(
     return Err("peer $connId is not open")
   }
 
+  if (peer.handle != 0u64 && wsPeerHasPendingTx(peer)) {
+    val preOk = hubFlushPeerTx(peer, net)
+    if (!preOk) {
+      peer = peer.copy(
+        state = WsPeerState.Closing,
+        closeCode = CLOSE_ABNORMAL,
+        closeReason = "socket send failed",
+        hadError = true,
+        txBuf = Bytes(),
+        txPos = 0u64
+      )
+      peers[idx] = peer
+      hub = hubWithPeers(hub, peers)
+      hubRemovePeerFromAllRooms(hub, connId)
+      return Err("socket send failed for peer $connId")
+    }
+  }
+
+  if (wsPeerPendingTxLen(peer) + wire.len > HUB_SLOW_CONSUMER_MAX_TX_BYTES) {
+    if (peer.handle != 0u64 && !peer.closeSent) {
+      val closeWire = encodeUnmaskedFrame(true, OP_CLOSE, encodeClosePayload(CLOSE_POLICY, "slow consumer"))
+      net.send(peer.handle, closeWire)
+    }
+    peer = peer.copy(
+      state = WsPeerState.Closing,
+      closeCode = CLOSE_POLICY,
+      closeReason = "slow consumer",
+      closeSent = true,
+      hadError = true,
+      txBuf = Bytes(),
+      txPos = 0u64
+    )
+    hubUpdateWatch(hub, net, peer)
+    peers[idx] = peer
+    hub = hubWithPeers(hub, peers)
+    hubRemovePeerFromAllRooms(hub, connId)
+    return Err("evicted slow consumer $connId")
+  }
+
   wsPeerQueueTx(peer, wire)
   val ok = hubFlushPeerTx(peer, net)
   if (!ok) {
@@ -708,6 +759,7 @@ private fun hubQueueAndFlush(
     )
     peers[idx] = peer
     hub = hubWithPeers(hub, peers)
+    hubRemovePeerFromAllRooms(hub, connId)
     return Err("socket send failed for peer $connId")
   }
   hubUpdateWatch(hub, net, peer)
@@ -828,33 +880,20 @@ fun WsHub.leaveRoom(&mut this, connId: U64, room: &String): Bool {
 // Returns the number of open peers queued/sent to.
 fun WsHub.broadcastAll(&mut this, net: &mut Net, msg: &WsMessage): U64 {
   val wire = encodeServerMessageFrame(msg)
-  var sentCount = 0u64
-  var peers = this.peers.share()
-  this = hubWithPeers(this, Buf<WsPeer>())
-
-  for (i in 0u64 until peers.len) {
-    var peer = peers[i].share()
-    if (peer.state == WsPeerState.Open) {
-      wsPeerQueueTx(peer, wire)
-      val ok = hubFlushPeerTx(peer, net)
-      if (!ok) {
-        peer = peer.copy(
-          state = WsPeerState.Closing,
-          closeCode = CLOSE_ABNORMAL,
-          closeReason = "socket send failed",
-          hadError = true,
-          txBuf = Bytes(),
-          txPos = 0u64
-        )
-      } else {
-        hubUpdateWatch(this, net, peer)
-        sentCount = sentCount + 1u64
-      }
-      peers[i] = peer
+  var openIds = Buf<U64>.withCapacity(this.peers.len)
+  for (i in 0u64 until this.peers.len) {
+    if (this.peers[i].state == WsPeerState.Open) {
+      openIds.push(this.peers[i].connId)
     }
   }
-
-  this = hubWithPeers(this, peers)
+  var sentCount = 0u64
+  for (i in 0u64 until openIds.len) {
+    val r = hubQueueAndFlush(this, net, openIds[i], wire)
+    when (r) {
+      is Ok -> { sentCount = sentCount + 1u64 }
+      is Err -> {}
+    }
+  }
   sentCount
 }
 
@@ -1120,6 +1159,41 @@ fun WsHub.takeSansIoTx(&mut this, connId: U64, events: &mut Buf<WsEvent>): Bytes
     hubRemovePeerByConnId(this, connId)
   }
   out
+}
+
+// Queue a binary payload to `connId` in sans-I/O mode, enforcing the 512 KB slow-consumer ceiling.
+fun WsHub.sendBinaryQueued(&mut this, connId: U64, payload: &Bytes): Result<Bool, String> {
+  val idxOpt = this.connToIdx.get(connId)
+  if (idxOpt == null) { return Err("unknown connId $connId") }
+  val idx = idxOpt
+  val wire = encodeUnmaskedFrame(true, OP_BINARY, payload)
+
+  var peers = this.peers.share()
+  this = hubWithPeers(this, Buf<WsPeer>())
+  var peer = peers[idx].share()
+  if (peer.state != WsPeerState.Open) {
+    this = hubWithPeers(this, peers)
+    return Err("peer $connId is not open")
+  }
+  if (wsPeerPendingTxLen(peer) + wire.len > HUB_SLOW_CONSUMER_MAX_TX_BYTES) {
+    peer = peer.copy(
+      state = WsPeerState.Closing,
+      closeCode = CLOSE_POLICY,
+      closeReason = "slow consumer",
+      closeSent = true,
+      hadError = true,
+      txBuf = Bytes(),
+      txPos = 0u64
+    )
+    peers[idx] = peer
+    this = hubWithPeers(this, peers)
+    hubRemovePeerFromAllRooms(this, connId)
+    return Err("evicted slow consumer $connId")
+  }
+  wsPeerQueueTx(peer, wire)
+  peers[idx] = peer
+  this = hubWithPeers(this, peers)
+  Ok(true)
 }
 
 // Queue a broadcast to all open peers in sans-I/O mode (without calling `Net.send`).
