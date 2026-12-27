@@ -4,8 +4,9 @@ Pure CleverLang RFC 6455 WebSocket **client & multi-client server** library (`ws
 
 - **Zero `unsafe`**, **zero `extern`** in `src/*.clvr`
 - **Concurrent Multi-Client `WsHub` Server**: non-blocking `Net.poller()` event loop with incremental per-peer HTTP/1.1 Upgrade & RFC 6455 frame state machines, per-peer outbound write queues (`txBuf`), **rooms** (`joinRoom`/`leaveRoom`), and zero-reencode **broadcast** (`broadcastAll`/`broadcastRoom`)
-- **M:N `suspend` Async API**: `wsConnectAsync`, `wsAcceptAsync`, `sendTextAsync`, `sendBinaryAsync`, `recvMessageAsync` built on CleverLang's native `std.async`
-- **Fluent Builders**: `wsClient(url)` and `wsServer()` for clean, declarative configuration
+- **M:N `suspend` Async API**: `wsConnectAsync`, `wsAcceptAsync`, `sendTextAsync`, `sendBinaryAsync`, `recvMessageAsync`, and non-poisoning `recvFrameAsyncTimeout` / `recvMessageAsyncTimeout` built on CleverLang's native `std.async`
+- **Non-Poisoning Timeout Reads**: `recvFrameTimeout` / `recvMessageTimeout` (sync) and `recvFrameAsyncTimeout` / `recvMessageAsyncTimeout` (async) return `Ok(null)` on timeout without poisoning `WsStream` (plain TCP or TLS 1.3) or losing partial frame/fragment state—ideal for long-lived `wss://` clients with periodic heartbeats
+- **Fluent Builders**: `wsClient(url)` (with `.caAnchor(...)`, `.caAnchors(...)`, `.nowSecs(...)`) and `wsServer()` for clean, declarative configuration
 - **Full RFC 6455 + RFC 3174 compliance**: SHA-1 `Sec-WebSocket-Accept`, 7/16/64-bit payload lengths, XOR masking, fragmented message reassembly with interleaved Ping/Pong/Close, auto-Pong, and TLS 1.3 (`wss://`)
 
 ## Quickstart
@@ -31,7 +32,7 @@ fun runClient(net: &mut Net, rng: &mut Rng, out: &mut Out): U64 {
     }
   }
 
-  conn.sendText(net, rng, "Hello from clever-ws v0.2.0!")
+  conn.sendText(net, rng, "Hello from clever-ws v0.2.1!")
 
   val recvRes = conn.recvMessage(net, rng)
   when (recvRes) {
@@ -53,13 +54,54 @@ fun runClient(net: &mut Net, rng: &mut Rng, out: &mut Out): U64 {
 }
 ```
 
-For `wss://`, add one or more DER-encoded CA trust anchors via `.caAnchor(caDerBytes)`:
+For `wss://`, add one or more DER-encoded CA trust anchors via `.caAnchor(caDerBytes)` or `.caAnchors(caDerList)`, and set the current Unix timestamp via `.nowSecs(unixSecs)` for TLS 1.3 certificate validity checks:
 
 ```clever
 val connRes = wsClient("wss://echo.example.com/ws")
-  .caAnchor(caDerBytes)
+  .caAnchors(caDerList)
+  .nowSecs(currentUnixSecs)
   .timeoutMs(10000u64)
   .connect(net, rng)
+```
+
+### Non-Poisoning Timeout Reads (Long-Lived Clients & Heartbeat Loops)
+
+Use `recvMessageTimeout` (sync) or `recvMessageAsyncTimeout` (`suspend` async) when polling a long-lived `ws://` or `wss://` connection while sending periodic heartbeats. On read timeout, both return `Ok(null)` without poisoning the underlying TCP/TLS stream (`conn.isOpen()` stays `true`) and preserve any already-buffered partial frame bytes or in-progress fragmented message state:
+
+```clever
+// Synchronous heartbeat + receive loop
+while (conn.isOpen()) {
+  val r = conn.recvMessageTimeout(net, rng, 250u64)
+  when (r) {
+    is Ok -> {
+      val msg = r.value.share()
+      if (msg != null) {
+        // Handle WsMessage.Text / Binary / Pong / Close
+      }
+      // On Ok(null), timed out cleanly — check heartbeat timer and send heartbeat if due
+    }
+    is Err -> break
+  }
+}
+```
+
+And asynchronously with `std.async`:
+
+```clever
+suspend fun gatewayLoop(conn: &mut WsConn, net: &mut Net, clock: &mut Clock, rng: &mut Rng) {
+  while (conn.isOpen()) {
+    val r = conn.recvMessageAsyncTimeout(net, clock, rng, 250u64)
+    when (r) {
+      is Ok -> {
+        val msg = r.value.share()
+        if (msg != null) {
+          // Dispatch message
+        }
+      }
+      is Err -> break
+    }
+  }
+}
 ```
 
 ### Multi-Client Multiplayer / Room Server (`WsHub`)
@@ -194,10 +236,10 @@ clever test src/laws.clvr --n 100
 | `src/frame.clvr` | RFC 6455 opcodes, close codes, `applyMask`, `encodeFrame`, `tryDecodeFrame`, `WsFragmentAssembler` |
 | `src/handshake.clvr` | `parseWsUrl`, client & server HTTP/1.1 Upgrade codecs and validators |
 | `src/transport.clvr` | `WsStream` over plain TCP, TLS 1.3 (`wss://`), and accepted server sockets |
-| `src/conn.clvr` | `WsConfig`, `WsConn`, `WsServer`, `wsConnect`/`wsConnectUrl`, `wsListen`/`wsAccept` |
+| `src/conn.clvr` | `WsConfig`, `WsConn`, `WsServer`, `wsConnect`/`wsConnectUrl`, `wsListen`/`wsAccept`, `recvFrameTimeout`/`recvMessageTimeout` |
 | `src/hub.clvr` | Concurrent non-blocking `WsHub` over `Net.poller()`, rooms & broadcast, sans-I/O peer state machine |
-| `src/async_conn.clvr` | `suspend` async API (`wsConnectAsync`, `wsAcceptAsync`, `sendTextAsync`, `sendBinaryAsync`, `recvMessageAsync`) |
-| `src/builder.clvr` | Fluent `WsClientBuilder` (`wsClient`) and `WsServerBuilder` (`wsServer`) |
+| `src/async_conn.clvr` | `suspend` async API (`wsConnectAsync`, `wsAcceptAsync`, `sendTextAsync`, `sendBinaryAsync`, `recvMessageAsync`, `recvFrameAsyncTimeout`, `recvMessageAsyncTimeout`) |
+| `src/builder.clvr` | Fluent `WsClientBuilder` (`wsClient`, `caAnchor`, `caAnchors`, `nowSecs`) and `WsServerBuilder` (`wsServer`) |
 | `src/laws.clvr` | Property-based and deterministic RFC 3174 / RFC 6455 / `WsHub` / builder laws |
 | `examples/loopback_test.clvr` | End-to-end TCP loopback client <-> server test suite |
 | `examples/hub_multi_client_test.clvr` | 3-client concurrent `WsHub` rooms/broadcast/auto-Pong/close TCP loopback test |

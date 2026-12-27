@@ -667,3 +667,191 @@ law hub_sans_io_rejects_unmasked_client_frame(): {
   } else { false }
   hasErr && hasDisc && closeTx.len > 0u64 && peer.state == WsPeerState.Closed
 }
+
+// ---- Multi-anchor builder (`caAnchors`), `nowSecs`, and non-poisoning timeout invariants --
+
+law builder_client_ca_anchors_appends_all(): {
+  var batch = Buf<Bytes>()
+  batch.push(b"\x30\x82\x01\x01")
+  batch.push(b"\x30\x82\x01\x02")
+  val empty = Buf<Bytes>()
+
+  val b = wsClient("wss://gateway.example.com/?v=10")
+    .caAnchor(b"\x30\x82\x01\x00")
+    .caAnchors(batch)
+    .caAnchors(empty)
+    .caAnchor(b"\x30\x82\x01\x03")
+    .nowSecs(1760000000u64)
+  val cfg = b.buildConfig()
+
+  cfg.caAnchors.len == 4u64 &&
+    cfg.caAnchors[0u64] == b"\x30\x82\x01\x00" &&
+    cfg.caAnchors[1u64] == b"\x30\x82\x01\x01" &&
+    cfg.caAnchors[2u64] == b"\x30\x82\x01\x02" &&
+    cfg.caAnchors[3u64] == b"\x30\x82\x01\x03" &&
+    cfg.nowSecs == 1760000000u64
+}
+
+law builder_client_now_secs_property(secs: U64): {
+  var anchors = Buf<Bytes>()
+  anchors.push(b"\x30\x82\x00\x01")
+  val cfg = wsClient("wss://example.org/ws")
+    .nowSecs(secs)
+    .caAnchors(anchors)
+    .timeoutMs(4200u64)
+    .buildConfig()
+  cfg.nowSecs == secs &&
+    cfg.caAnchors.len == 1u64 &&
+    cfg.connectTimeoutMs == 4200u64 &&
+    cfg.ioTimeoutMs == 4200u64
+}
+
+law stream_non_poisoning_timeout_open_invariant(): {
+  // Plain TCP stream with handle > 0 and err == "" stays open.
+  val plainOpen = wsStreamFromAccepted(42u64)
+  val plainPoisoned = plainOpen.copy(err = "socket recv failed")
+
+  // TLS 1.3 stream with err == "" (the post-timeout state when `netAgain` does not set `err`)
+  // MUST remain open and preserve buffered rx/tls state.
+  val tlsAfterTimeout = WsStream(
+    99u64,
+    true,
+    Bytes(),
+    Bytes(),
+    [0u8; 3072],
+    b"tls-in",
+    2u64,
+    6u64,
+    Bytes(),
+    b"partial-rx",
+    3u64,
+    ""
+  )
+  val tlsAfterFatal = tlsAfterTimeout.copy(err = "TLS 1.3 peer sent fatal alert")
+  val closed = wsStreamClosed()
+
+  plainOpen.isOpen() &&
+    !plainPoisoned.isOpen() &&
+    tlsAfterTimeout.isOpen() &&
+    tlsAfterTimeout.unreadBytes() == b"tial-rx" &&
+    !tlsAfterFatal.isOpen() &&
+    !closed.isOpen()
+}
+
+law timeout_preserves_partial_frame_across_reads(): {
+  val f1 = encodeUnmaskedFrame(true, OP_TEXT, b"heartbeat-ack-payload")
+  val f2 = encodeUnmaskedFrame(true, OP_BINARY, b"\xde\xad\xbe\xef")
+  var both = Bytes.withCapacity(f1.len + f2.len)
+  both.append(f1)
+  both.append(f2)
+
+  var allOk = true
+  for (cut in 1u64 until f1.len) {
+    // Simulate partial bytes buffered before a read timeout (`Ok(null)`).
+    val prefix = f1.sub(0u64, cut).toBuf()
+    var st = WsStream(
+      7u64,
+      true,
+      Bytes(),
+      Bytes(),
+      [0u8; 3072],
+      Bytes(),
+      0u64,
+      0u64,
+      Bytes(),
+      prefix,
+      0u64,
+      ""
+    )
+    // Timeout occurs while frame is incomplete: stream stays open and partial rxBuf stays intact.
+    val decBefore = tryDecodeFrame(st.rxBuf, st.rxPos, WS_DEFAULT_MAX_FRAME_LEN)
+    val incompleteOk = when (decBefore) {
+      is WsFrameDecodeResult.Incomplete -> true
+      else -> false
+    }
+    if (!incompleteOk || !st.isOpen() || st.unreadBytes().len != cut) {
+      allOk = false
+      break
+    }
+
+    // Subsequent read delivers remaining bytes of f1 plus pipelined f2.
+    var rx = st.rxBuf.share()
+    st = st.copy(rxBuf = Bytes())
+    rx.append(both.sub(cut, both.len - cut))
+    st = st.copy(rxBuf = rx)
+
+    val dec1 = tryDecodeFrame(st.rxBuf, st.rxPos, WS_DEFAULT_MAX_FRAME_LEN)
+    when (dec1) {
+      is WsFrameDecodeResult.Frame -> {
+        if (dec1.frame.opcode != OP_TEXT || dec1.frame.payload != b"heartbeat-ack-payload") {
+          allOk = false
+          break
+        }
+        st.consumeRx(dec1.nextPos - st.rxPos)
+      }
+      else -> {
+        allOk = false
+        break
+      }
+    }
+
+    val dec2 = tryDecodeFrame(st.rxBuf, st.rxPos, WS_DEFAULT_MAX_FRAME_LEN)
+    when (dec2) {
+      is WsFrameDecodeResult.Frame -> {
+        if (dec2.frame.opcode != OP_BINARY || dec2.frame.payload != b"\xde\xad\xbe\xef") {
+          allOk = false
+          break
+        }
+        st.consumeRx(dec2.nextPos - st.rxPos)
+      }
+      else -> {
+        allOk = false
+        break
+      }
+    }
+
+    if (st.unreadBytes().len != 0u64 || !st.isOpen()) {
+      allOk = false
+      break
+    }
+  }
+  allOk
+}
+
+law timeout_preserves_partial_fragment_state(): {
+  // Simulate receiving fragment 1, then experiencing read timeout(s) (Ok(null)) while keeping
+  // WsConn alive & sending heartbeats, then receiving an interleaved Pong and final fragment.
+  var asm = newFragmentAssembler(4096u64)
+  val r1 = asm.feed(WsFrame(false, OP_TEXT, false, [0u8; 4], b"{\"op\":0,\"d\":"))
+  val ok1 = when (r1) { is Ok -> { val v = r1.value.share(); v == null }; is Err -> false }
+  val activeMidTimeout = asm.active && asm.initialOpcode == OP_TEXT && asm.acc == b"{\"op\":0,\"d\":"
+
+  // Interleaved control frame arrives after a timeout window; fragment buffer must stay intact.
+  val rPong = asm.feed(WsFrame(true, OP_PONG, false, [0u8; 4], b"hb"))
+  val okPong = when (rPong) {
+    is Ok -> {
+      val v = rPong.value.share()
+      if (v != null) {
+        val m: WsMessage = v
+        m == WsMessage.Pong(b"hb")
+      } else { false }
+    }
+    is Err -> false
+  }
+  val stillActive = asm.active && asm.acc == b"{\"op\":0,\"d\":"
+
+  // Final continuation arrives on a later recvMessageTimeout / recvMessageAsyncTimeout call.
+  val r2 = asm.feed(WsFrame(true, OP_CONT, false, [0u8; 4], b"{\"ok\":true}}"))
+  val ok2 = when (r2) {
+    is Ok -> {
+      val v = r2.value.share()
+      if (v != null) {
+        val m: WsMessage = v
+        m == WsMessage.Text("{\"op\":0,\"d\":{\"ok\":true}}")
+      } else { false }
+    }
+    is Err -> false
+  }
+
+  ok1 && activeMidTimeout && okPong && stillActive && ok2 && !asm.active
+}

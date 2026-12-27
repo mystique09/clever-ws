@@ -1,13 +1,13 @@
 package clever_ws
 
-import std.async.sendAllAsync
+import std.async.{recvWithTimeoutAsync, sendAllAsync}
 import std.base64.base64Encode
 import tls13.{tls13_client_new, tls13_close, tls13_entropy_size, tls13_feed, tls13_output,
   tls13_read, tls13_state_size, tls13_status, tls13_work_size, tls13_write}
 
 // M:N `suspend` async WebSocket client and server API built on CleverLang's native
-// `std.async` (`sendAllAsync`) and `Net` async primitives (`connectAsync`, `acceptAsync`,
-// `recvAsync`, `sendAsync`). Zero `unsafe`, zero `extern`.
+// `std.async` (`sendAllAsync`, `recvWithTimeoutAsync`) and `Net` async primitives
+// (`connectAsync`, `acceptAsync`, `recvAsync`, `sendAsync`). Zero `unsafe`, zero `extern`.
 
 private const WS_ASYNC_TLS_ERR: U64 = 18446744073709551360u64
 private const WS_ASYNC_TLS_IN_BUF: U64 = 65536u64
@@ -244,6 +244,114 @@ suspend fun WsStream.readMoreAsync(&mut this, net: &mut Net): Result<U64, String
     is Ok -> r.value
     is Err -> return Err(r.error.share())
   }
+  var rx = this.rxBuf.share()
+  var pos = this.rxPos
+  this = this.copy(rxBuf = Bytes())
+  if (pos > 0u64 && pos >= rx.len) {
+    rx = Bytes()
+    pos = 0u64
+  } else if (pos >= WS_ASYNC_RX_COMPACT_THRESHOLD) {
+    rx = rx.sub(pos, rx.len - pos).toBuf()
+    pos = 0u64
+  }
+  rx.append(tmp.sub(0u64, n))
+  this = this.copy(rxBuf = rx, rxPos = pos)
+  Ok(n)
+}
+
+// Receive up to `buf.len` plaintext bytes asynchronously with a timeout in milliseconds.
+// Supports both plain TCP and TLS 1.3 via `std.async.recvWithTimeoutAsync`.
+// Returns `Ok(null)` on `netAgain` timeout WITHOUT poisoning `s0.err` (`s0.isOpen()` stays `true`),
+// `Ok(n)` when `n > 0` plaintext bytes arrived, or `Err(...)` on real socket/TLS error or EOF.
+suspend fun wsStreamRecvChunkAsyncTimeout(
+  s0: &mut WsStream,
+  net: &mut Net,
+  clock: &mut Clock,
+  buf: &mut Bytes,
+  timeoutMs: U64
+): Result<U64?, String> {
+  if (!s0.isOpen()) { return Err("stream is closed: ${s0.err}") }
+  if (!s0.isTls) {
+    val n = recvWithTimeoutAsync(net, clock, s0.h, buf, timeoutMs)
+    if (n == netAgain) { return Ok(null) }
+    if (n == fsFail || n > buf.len) {
+      s0 = s0.copy(err = "async socket recv failed")
+      return Err("async socket recv failed")
+    }
+    if (n == 0u64) {
+      s0 = s0.copy(err = "connection closed by peer")
+      return Err("connection closed by peer")
+    }
+    return Ok(n)
+  }
+
+  var st = s0.st.share()
+  var wk = s0.wk.share()
+  var out = s0.tlsOut.share()
+  var inb = s0.tlsIn.share()
+  var rx = s0.rxBuf.share()
+  val h = s0.h
+  val rxPos = s0.rxPos
+  var pos = s0.tlsInPos
+  var len = s0.tlsInLen
+  var ks = s0.ks
+  s0 = s0.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var res = 0u64
+  var timedOut = false
+  var why = ""
+
+  for (k in 0u64 until 1000000u64) {
+    val a = tls13_read(st, wk, buf)
+    if (a >= WS_ASYNC_TLS_ERR) { why = "TLS 1.3 read error"; break }
+    if (a > 0u64) { res = a; break }
+    val s = tls13_status(st, wk)
+    if (s >= WS_ASYNC_TLS_ERR) { why = "TLS 1.3 status error"; break }
+    if ((s & 8u64) != 0u64) { why = "TLS 1.3 peer sent fatal alert"; break }
+    if ((s & 2u64) != 0u64) { why = "TLS 1.3 connection closed by peer"; break }
+    if (pos >= len) {
+      val n = recvWithTimeoutAsync(net, clock, h, inb, timeoutMs)
+      if (n == netAgain) { timedOut = true; break }
+      if (n == 0u64) { why = "TLS 1.3 connection closed unexpectedly"; break }
+      if (n == fsFail || n > inb.len) { why = "TLS 1.3 async socket read failed"; break }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= WS_ASYNC_TLS_ERR || used > len - pos) { why = "TLS 1.3 feed error"; break }
+    pos = pos + used
+    if (!wsTlsDrainAsync(net, h, st, wk, out)) { why = "TLS 1.3 send failed"; break }
+    if (used == 0u64 && (tls13_status(st, wk) & 42u64) == 0u64) {
+      why = "TLS 1.3 read stalled"
+      break
+    }
+  }
+
+  if (res == 0u64 && !timedOut && why.utf8.len == 0u64) {
+    why = "TLS 1.3 read exceeded iteration limit"
+  }
+  val errStr = if (why.utf8.len > 0u64) { why } else { "" }
+  s0 = WsStream(h, true, st, wk, ks, inb, pos, len, out, rx, rxPos, errStr.share())
+  if (errStr.utf8.len > 0u64) { return Err(errStr) }
+  if (timedOut) { return Ok(null) }
+  Ok(res)
+}
+
+// Read more plaintext bytes asynchronously into `rxBuf` with a timeout in milliseconds.
+// Returns `Ok(null)` on timeout without poisoning `this.err` or losing buffered `rxBuf` bytes.
+suspend fun WsStream.readMoreAsyncTimeout(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  timeoutMs: U64
+): Result<U64?, String> {
+  var tmp = Bytes.zeros(WS_ASYNC_RX_CHUNK)
+  val r = wsStreamRecvChunkAsyncTimeout(this, net, clock, tmp, timeoutMs)
+  val nOpt = when (r) {
+    is Ok -> r.value
+    is Err -> return Err(r.error.share())
+  }
+  if (nOpt == null) { return Ok(null) }
+  val n: U64 = nOpt
   var rx = this.rxBuf.share()
   var pos = this.rxPos
   this = this.copy(rxBuf = Bytes())
@@ -774,6 +882,189 @@ suspend fun WsConn.recvMessageAsync(
     )
     val fed = asm.feed(frame)
     this = WsConn(st, role, proto, path, asm, maxFrame, timeout, autoPong, closeSent, closeRecv)
+
+    when (fed) {
+      is Err -> return Err(fed.error.share())
+      is Ok -> {
+        val maybeMsg = fed.value.share()
+        if (maybeMsg != null) {
+          val msg: WsMessage = maybeMsg
+          when (msg) {
+            is WsMessage.Ping -> {
+              if (this.autoPong) {
+                val pr = this.sendPongAsync(net, rng, msg.bytes)
+                when (pr) {
+                  is Ok -> {}
+                  is Err -> return Err(pr.error.share())
+                }
+              } else {
+                return Ok(msg)
+              }
+            }
+            is WsMessage.Close -> {
+              val code = msg.code
+              val reason = msg.reason.share()
+              this = WsConn(
+                this.stream.share(),
+                this.role,
+                this.protocol.share(),
+                this.requestPath.share(),
+                this.assembler.share(),
+                this.maxFrameLen,
+                this.ioTimeoutMs,
+                this.autoPong,
+                this.closeSent,
+                true
+              )
+              if (!this.closeSent) {
+                val echoCode = if (code == CLOSE_NO_STATUS) { CLOSE_NORMAL } else { code }
+                this.sendCloseAsync(net, rng, echoCode, "")
+              }
+              return Ok(WsMessage.Close(code, reason))
+            }
+            else -> return Ok(msg)
+          }
+        }
+      }
+    }
+  }
+  Err("exceeded maximum message receive iterations")
+}
+
+// Receive and validate a single WebSocket frame asynchronously, waiting up to `timeoutMs` ms
+// per read step. Returns `Ok(null)` on timeout without poisoning `stream` or losing
+// already-buffered partial frame bytes in `rxBuf`.
+suspend fun WsConn.recvFrameAsyncTimeout(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  timeoutMs: U64
+): Result<WsFrame?, String> {
+  val maxLen = this.maxFrameLen
+  val savedIoTimeout = this.ioTimeoutMs
+  val role = this.role
+
+  for (step in 0u64 until 1048576u64) {
+    val dec = tryDecodeFrame(this.stream.rxBuf, this.stream.rxPos, maxLen)
+    when (dec) {
+      is WsFrameDecodeResult.Frame -> {
+        val consumed = dec.nextPos - this.stream.rxPos
+        val frame = dec.frame.share()
+        var st = this.stream.share()
+        val proto = this.protocol.share()
+        val path = this.requestPath.share()
+        val asm = this.assembler.share()
+        val autoPong = this.autoPong
+        val closeSent = this.closeSent
+        val closeRecv = this.closeReceived
+        this = WsConn(
+          wsStreamClosed(),
+          role,
+          "",
+          "",
+          newFragmentAssembler(maxLen),
+          maxLen,
+          savedIoTimeout,
+          autoPong,
+          closeSent,
+          closeRecv
+        )
+        st.consumeRx(consumed)
+        this = WsConn(st, role, proto, path, asm, maxLen, savedIoTimeout, autoPong, closeSent, closeRecv)
+
+        if (role == WsRole.Server && !frame.masked) {
+          return Err("protocol error: client sent unmasked frame")
+        }
+        if (role == WsRole.Client && frame.masked) {
+          return Err("protocol error: server sent masked frame")
+        }
+        return Ok(frame)
+      }
+      is WsFrameDecodeResult.ProtocolError -> {
+        return Err("protocol error (${dec.closeCode}): ${dec.reason}")
+      }
+      is WsFrameDecodeResult.Incomplete -> {
+        var st = this.stream.share()
+        val proto = this.protocol.share()
+        val path = this.requestPath.share()
+        val asm = this.assembler.share()
+        val autoPong = this.autoPong
+        val closeSent = this.closeSent
+        val closeRecv = this.closeReceived
+        this = WsConn(
+          wsStreamClosed(),
+          role,
+          "",
+          "",
+          newFragmentAssembler(maxLen),
+          maxLen,
+          savedIoTimeout,
+          autoPong,
+          closeSent,
+          closeRecv
+        )
+        val rd = st.readMoreAsyncTimeout(net, clock, timeoutMs)
+        this = WsConn(st, role, proto, path, asm, maxLen, savedIoTimeout, autoPong, closeSent, closeRecv)
+        when (rd) {
+          is Ok -> {
+            val nOpt = rd.value
+            if (nOpt == null) { return Ok(null) }
+          }
+          is Err -> return Err(rd.error.share())
+        }
+      }
+    }
+  }
+  Err("exceeded maximum frame decode iterations")
+}
+
+// Receive the next complete `WsMessage` asynchronously, waiting up to `timeoutMs` ms per read step.
+// - Returns `Ok(null)` if `recvFrameAsyncTimeout` times out (without poisoning `stream` or losing
+//   partial buffered frame bytes or partial fragment state in `assembler`).
+// - Automatically reassembles fragmented Text/Binary frames across interleaved control frames.
+// - When `autoPong == true`, automatically replies with Pong on incoming Ping and keeps reading.
+// - On incoming Close, echoes a Close frame if one was not yet sent (RFC 6455 §5.5.1).
+suspend fun WsConn.recvMessageAsyncTimeout(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  timeoutMs: U64
+): Result<WsMessage?, String> {
+  for (step in 0u64 until 1048576u64) {
+    val fr = this.recvFrameAsyncTimeout(net, clock, timeoutMs)
+    val frameOpt = when (fr) {
+      is Ok -> fr.value.share()
+      is Err -> return Err(fr.error.share())
+    }
+    if (frameOpt == null) { return Ok(null) }
+    val frame: WsFrame = frameOpt
+
+    var asm = this.assembler.share()
+    val maxMsg = asm.maxMessageLen
+    val st = this.stream.share()
+    val role = this.role
+    val proto = this.protocol.share()
+    val path = this.requestPath.share()
+    val maxFrame = this.maxFrameLen
+    val savedIoTimeout = this.ioTimeoutMs
+    val autoPong = this.autoPong
+    val closeSent = this.closeSent
+    val closeRecv = this.closeReceived
+    this = WsConn(
+      wsStreamClosed(),
+      role,
+      "",
+      "",
+      newFragmentAssembler(maxMsg),
+      maxFrame,
+      savedIoTimeout,
+      autoPong,
+      closeSent,
+      closeRecv
+    )
+    val fed = asm.feed(frame)
+    this = WsConn(st, role, proto, path, asm, maxFrame, savedIoTimeout, autoPong, closeSent, closeRecv)
 
     when (fed) {
       is Err -> return Err(fed.error.share())

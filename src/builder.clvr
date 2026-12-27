@@ -51,6 +51,15 @@ fun WsClientBuilder.caAnchor(this, der: &Bytes): WsClientBuilder {
   WsClientBuilder(this.targetUrl.share(), this.cfg.clone().withCaAnchors(anchors))
 }
 
+// Append multiple DER-encoded TLS 1.3 CA trust anchors for `wss://` connections.
+fun WsClientBuilder.caAnchors(this, anchors: &Buf<Bytes>): WsClientBuilder {
+  var next = this.cfg.caAnchors.share()
+  for (i in 0u64 until anchors.len) {
+    next.push(anchors[i].toBuf())
+  }
+  WsClientBuilder(this.targetUrl.share(), this.cfg.clone().withCaAnchors(next))
+}
+
 // Set the current Unix timestamp in seconds for TLS 1.3 certificate validity checks.
 fun WsClientBuilder.nowSecs(this, secs: U64): WsClientBuilder =
   WsClientBuilder(this.targetUrl.share(), this.cfg.clone().withNowSecs(secs))
