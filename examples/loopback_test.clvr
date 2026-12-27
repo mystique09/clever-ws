@@ -280,9 +280,9 @@ private fun runLoopbackSuite(net: &mut Net, rng: &mut Rng, out: &mut Out): U64 {
   0u64
 }
 
-fun main(io: Io): U64 {
+fun main(io: Io): U8 {
   var net = io.net
   var rng = io.rng
   var out = io.out
-  runLoopbackSuite(net, rng, out)
+  runLoopbackSuite(net, rng, out).truncU8()
 }

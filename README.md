@@ -234,7 +234,7 @@ clever test src/laws.clvr --n 100
 ### Windows / Linux Notes
 
 - **Linux / macOS**: `clever c examples/loopback_test.clvr --exe -o loopback_test` links directly against CleverLang's bundled POSIX `Net` runtime.
-- **Windows**: Set `$env:CLEVER_CACHE = "$HOME\.clever"` when calling `clever`. `clever check`, `clever test`, and `clever c --caps=host` run natively on Windows; for live sockets, either cross-compile for Linux (`clever c <file> --exe --platform linux-x86_64 -o prog`) or link `--caps=host` C output against a Winsock2 host harness.
+- **Windows**: Set `$env:CLEVER_CACHE = "$HOME\.clever"` when calling `clever`. `clever check`, `clever test`, and `clever c --caps=host` run natively on Windows; because CleverLang 0.4.3's bundled `clever_io.c` targets POSIX (`arpa/inet.h`), use **WSL2 / Linux / macOS** for `clever c --exe`, or link `--caps=host` C output against a Winsock2 host harness.
 
 ## Module Layout
 

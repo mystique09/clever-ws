@@ -272,9 +272,9 @@ private fun runMultiClientHubSuite(net: &mut Net, rng: &mut Rng, out: &mut Out):
   0u64
 }
 
-fun main(io: Io): U64 {
+fun main(io: Io): U8 {
   var net = io.net
   var rng = io.rng
   var out = io.out
-  runMultiClientHubSuite(net, rng, out)
+  runMultiClientHubSuite(net, rng, out).truncU8()
 }
