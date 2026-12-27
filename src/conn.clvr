@@ -638,6 +638,153 @@ fun WsConn.recvMessage(&mut this, net: &mut Net, rng: &mut Rng): Result<WsMessag
   Err("exceeded maximum message receive iterations")
 }
 
+// Receive and validate a single WebSocket frame (enforcing RFC 6455 §5.1 masking rules),
+// waiting up to `timeoutMs` ms per read step.
+// Returns `Ok(null)` on timeout without poisoning `stream` or losing already-buffered
+// partial frame bytes in `rxBuf`, `Ok(frame)` on a complete frame, or `Err(...)` on error/EOF.
+fun WsConn.recvFrameTimeout(&mut this, net: &mut Net, timeoutMs: U64): Result<WsFrame?, String> {
+  val maxLen = this.maxFrameLen
+  val savedIoTimeout = this.ioTimeoutMs
+  val role = this.role
+
+  for (step in 0u64 until 1048576u64) {
+    val dec = tryDecodeFrame(this.stream.rxBuf, this.stream.rxPos, maxLen)
+    when (dec) {
+      is WsFrameDecodeResult.Frame -> {
+        val consumed = dec.nextPos - this.stream.rxPos
+        val frame = dec.frame.share()
+        var st = this.stream.share()
+        val proto = this.protocol.share()
+        val path = this.requestPath.share()
+        val asm = this.assembler.share()
+        val autoPong = this.autoPong
+        val closeSent = this.closeSent
+        val closeRecv = this.closeReceived
+        this = WsConn(wsStreamClosed(), role, "", "", newFragmentAssembler(maxLen), maxLen, savedIoTimeout, autoPong, closeSent, closeRecv)
+        st.consumeRx(consumed)
+        this = WsConn(st, role, proto, path, asm, maxLen, savedIoTimeout, autoPong, closeSent, closeRecv)
+
+        // RFC 6455 §5.1 masking enforcement:
+        // Client -> Server frames MUST be masked; Server -> Client frames MUST NOT be masked.
+        if (role == WsRole.Server && !frame.masked) {
+          return Err("protocol error: client sent unmasked frame")
+        }
+        if (role == WsRole.Client && frame.masked) {
+          return Err("protocol error: server sent masked frame")
+        }
+        return Ok(frame)
+      }
+      is WsFrameDecodeResult.ProtocolError -> {
+        return Err("protocol error (${dec.closeCode}): ${dec.reason}")
+      }
+      is WsFrameDecodeResult.Incomplete -> {
+        var st = this.stream.share()
+        val proto = this.protocol.share()
+        val path = this.requestPath.share()
+        val asm = this.assembler.share()
+        val autoPong = this.autoPong
+        val closeSent = this.closeSent
+        val closeRecv = this.closeReceived
+        this = WsConn(wsStreamClosed(), role, "", "", newFragmentAssembler(maxLen), maxLen, savedIoTimeout, autoPong, closeSent, closeRecv)
+        val rd = st.readMoreTimeout(net, timeoutMs)
+        this = WsConn(st, role, proto, path, asm, maxLen, savedIoTimeout, autoPong, closeSent, closeRecv)
+        when (rd) {
+          is Ok -> {
+            val nOpt = rd.value
+            if (nOpt == null) { return Ok(null) }
+          }
+          is Err -> return Err(rd.error.share())
+        }
+      }
+    }
+  }
+  Err("exceeded maximum frame decode iterations")
+}
+
+// Receive the next complete `WsMessage`, waiting up to `timeoutMs` ms per read step.
+// - Returns `Ok(null)` if `recvFrameTimeout` times out (without poisoning `stream` or losing
+//   partial buffered frame bytes or partial fragment state in `assembler`).
+// - Automatically reassembles fragmented Text/Binary frames across interleaved control frames.
+// - When `autoPong == true`, automatically replies with Pong on incoming Ping and keeps reading.
+// - On incoming Close, echoes a Close frame if one was not yet sent (RFC 6455 §5.5.1).
+fun WsConn.recvMessageTimeout(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  timeoutMs: U64
+): Result<WsMessage?, String> {
+  for (step in 0u64 until 1048576u64) {
+    val fr = this.recvFrameTimeout(net, timeoutMs)
+    val frameOpt = when (fr) {
+      is Ok -> fr.value.share()
+      is Err -> return Err(fr.error.share())
+    }
+    if (frameOpt == null) { return Ok(null) }
+    val frame: WsFrame = frameOpt
+
+    var asm = this.assembler.share()
+    val maxMsg = asm.maxMessageLen
+    val st = this.stream.share()
+    val role = this.role
+    val proto = this.protocol.share()
+    val path = this.requestPath.share()
+    val maxFrame = this.maxFrameLen
+    val savedIoTimeout = this.ioTimeoutMs
+    val autoPong = this.autoPong
+    val closeSent = this.closeSent
+    val closeRecv = this.closeReceived
+    this = WsConn(wsStreamClosed(), role, "", "", newFragmentAssembler(maxMsg), maxFrame, savedIoTimeout, autoPong, closeSent, closeRecv)
+    val fed = asm.feed(frame)
+    this = WsConn(st, role, proto, path, asm, maxFrame, savedIoTimeout, autoPong, closeSent, closeRecv)
+
+    when (fed) {
+      is Err -> return Err(fed.error.share())
+      is Ok -> {
+        val maybeMsg = fed.value.share()
+        if (maybeMsg != null) {
+          val msg: WsMessage = maybeMsg
+          when (msg) {
+            is WsMessage.Ping -> {
+              if (this.autoPong) {
+                val pr = this.sendPong(net, rng, msg.bytes)
+                when (pr) {
+                  is Ok -> {}
+                  is Err -> return Err(pr.error.share())
+                }
+              } else {
+                return Ok(msg)
+              }
+            }
+            is WsMessage.Close -> {
+              val code = msg.code
+              val reason = msg.reason.share()
+              this = WsConn(
+                this.stream.share(),
+                this.role,
+                this.protocol.share(),
+                this.requestPath.share(),
+                this.assembler.share(),
+                this.maxFrameLen,
+                this.ioTimeoutMs,
+                this.autoPong,
+                this.closeSent,
+                true
+              )
+              if (!this.closeSent) {
+                val echoCode = if (code == CLOSE_NO_STATUS) { CLOSE_NORMAL } else { code }
+                this.sendClose(net, rng, echoCode, "")
+              }
+              return Ok(WsMessage.Close(code, reason))
+            }
+            else -> return Ok(msg)
+          }
+        }
+      }
+    }
+  }
+  Err("exceeded maximum message receive iterations")
+}
+
 // Close the underlying transport immediately.
 fun WsConn.close(&mut this, net: &mut Net) {
   var st = this.stream.share()

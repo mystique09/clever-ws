@@ -223,11 +223,19 @@ fun WsStream.writeAll(&mut this, net: &mut Net, payload: &Bytes): Result<Bool, S
 }
 
 // Receive up to `buf.len` plaintext bytes from the stream.
-private fun wsStreamRecvChunk(s0: &mut WsStream, net: &mut Net, buf: &mut Bytes, timeoutMs: U64): Result<U64, String> {
+// Returns `Ok(n)` (`n > 0`) on data, `Ok(null)` on timeout (`netAgain`) WITHOUT poisoning
+// `s0.err` (`s0.isOpen()` remains `true` for both plain TCP and TLS 1.3), or `Err(...)`
+// on EOF or real socket/TLS error.
+private fun wsStreamRecvChunk(
+  s0: &mut WsStream,
+  net: &mut Net,
+  buf: &mut Bytes,
+  timeoutMs: U64
+): Result<U64?, String> {
   if (!s0.isOpen()) { return Err("stream is closed: ${s0.err}") }
   if (!s0.isTls) {
     val n = net.recvTimeout(s0.h, buf, timeoutMs)
-    if (n == netAgain) { return Err("read timed out after ${timeoutMs}ms") }
+    if (n == netAgain) { return Ok(null) }
     if (n == fsFail || n > buf.len) {
       s0 = s0.copy(err = "socket recv failed")
       return Err("socket recv failed")
@@ -251,6 +259,7 @@ private fun wsStreamRecvChunk(s0: &mut WsStream, net: &mut Net, buf: &mut Bytes,
   var ks = s0.ks
   s0 = s0.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
   var res = 0u64
+  var timedOut = false
   var why = ""
 
   for (k in 0u64 until 1000000u64) {
@@ -263,9 +272,9 @@ private fun wsStreamRecvChunk(s0: &mut WsStream, net: &mut Net, buf: &mut Bytes,
     if ((s & 2u64) != 0u64) { why = "TLS 1.3 connection closed by peer"; break }
     if (pos >= len) {
       val n = net.recvTimeout(h, inb, timeoutMs)
-      if (n == netAgain) { why = "TLS 1.3 read timed out"; break }
+      if (n == netAgain) { timedOut = true; break }
       if (n == 0u64) { why = "TLS 1.3 connection closed unexpectedly"; break }
-      if (n == fsFail) { why = "TLS 1.3 socket read failed"; break }
+      if (n == fsFail || n > inb.len) { why = "TLS 1.3 socket read failed"; break }
       pos = 0u64
       len = n
     }
@@ -279,20 +288,28 @@ private fun wsStreamRecvChunk(s0: &mut WsStream, net: &mut Net, buf: &mut Bytes,
     }
   }
 
+  if (res == 0u64 && !timedOut && why.utf8.len == 0u64) {
+    why = "TLS 1.3 read exceeded iteration limit"
+  }
   val errStr = if (why.utf8.len > 0u64) { why } else { "" }
   s0 = WsStream(h, true, st, wk, ks, inb, pos, len, out, rx, rxPos, errStr.share())
   if (errStr.utf8.len > 0u64) { return Err(errStr) }
+  if (timedOut) { return Ok(null) }
   Ok(res)
 }
 
 // Read more plaintext bytes from the underlying socket/TLS engine and append them into `rxBuf`.
-fun WsStream.readMore(&mut this, net: &mut Net, timeoutMs: U64): Result<U64, String> {
+// Returns `Ok(null)` on `netAgain` timeout without poisoning `this.err` or losing buffered `rxBuf` bytes,
+// `Ok(n)` when `n > 0` plaintext bytes arrived, and `Err(...)` on real socket/TLS error or EOF.
+fun WsStream.readMoreTimeout(&mut this, net: &mut Net, timeoutMs: U64): Result<U64?, String> {
   var tmp = Bytes.zeros(WS_RX_CHUNK)
   val r = wsStreamRecvChunk(this, net, tmp, timeoutMs)
-  val n = when (r) {
+  val nOpt = when (r) {
     is Ok -> r.value
     is Err -> return Err(r.error.share())
   }
+  if (nOpt == null) { return Ok(null) }
+  val n: U64 = nOpt
   var rx = this.rxBuf.share()
   var pos = this.rxPos
   this = this.copy(rxBuf = Bytes())
@@ -306,6 +323,27 @@ fun WsStream.readMore(&mut this, net: &mut Net, timeoutMs: U64): Result<U64, Str
   rx.append(tmp.sub(0u64, n))
   this = this.copy(rxBuf = rx, rxPos = pos)
   Ok(n)
+}
+
+// Read more plaintext bytes from the underlying socket/TLS engine and append them into `rxBuf`.
+// Returns `Err("...timed out...")` on timeout without poisoning `this.err`.
+fun WsStream.readMore(&mut this, net: &mut Net, timeoutMs: U64): Result<U64, String> {
+  val isTls = this.isTls
+  val r = this.readMoreTimeout(net, timeoutMs)
+  when (r) {
+    is Ok -> {
+      val nOpt = r.value
+      if (nOpt != null) {
+        val n: U64 = nOpt
+        Ok(n)
+      } else if (isTls) {
+        Err("TLS 1.3 read timed out")
+      } else {
+        Err("read timed out after ${timeoutMs}ms")
+      }
+    }
+    is Err -> Err(r.error.share())
+  }
 }
 
 // Advance `rxPos` by `count` bytes and compact `rxBuf` when exhausted or past threshold.
